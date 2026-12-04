@@ -112,14 +112,25 @@ function formatClock(ms) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function collectActiveTaskLogs(dirPath, activeTaskIds, nowMs) {
+function collectActiveTaskLogs(dirPath, activeTaskEntries, nowMs) {
   const logs = [];
-  if (!activeTaskIds || activeTaskIds.length === 0) return logs;
+  if (!activeTaskEntries || activeTaskEntries.length === 0) return logs;
   const tasksDir = path.join(dirPath, ".system_generated", "tasks");
-  for (const taskId of activeTaskIds) {
-    const logPath = path.join(tasksDir, `${taskId}.log`);
+  for (const entry of activeTaskEntries) {
+    const meta = typeof entry === "string" ? { taskId: entry, isCommandTask: true, isDaemon: false } : entry;
+    if (!meta?.taskId) continue;
+    const logPath = path.join(tasksDir, `${meta.taskId}.log`);
     const info = inspectTaskLog(logPath, nowMs);
-    if (info) logs.push(info);
+    if (info) {
+      logs.push({
+        ...info,
+        taskId: meta.taskId,
+        isCommandTask: meta.isCommandTask !== false,
+        isDaemon: Boolean(meta.isDaemon),
+        startedAtMs: Number(meta.startedAtMs || 0),
+        description: meta.description || ""
+      });
+    }
   }
   return logs;
 }
@@ -176,7 +187,7 @@ export class TranscriptScanner {
       if (cached.isTopLevel === false) return null;
       const rec = cached.record;
       // Always refresh active background task logs even when transcript mtime is unchanged
-      const activeTaskLogs = collectActiveTaskLogs(dirPath, rec.activeTaskIds, nowMs);
+      const activeTaskLogs = collectActiveTaskLogs(dirPath, rec.activeTaskMeta || rec.activeTaskIds, nowMs);
       const latestLogMtime = activeTaskLogs.reduce((m, t) => Math.max(m, t.size > 0 ? t.mtimeMs : 0), 0);
       const lastActivityMs = Math.max(rec.baseActivityMs, latestLogMtime);
       return {
@@ -232,19 +243,38 @@ export class TranscriptScanner {
     let latestStepTitle = "";
     let requestFeedbackPending = false;
     let usedUeTool = false;
-    const activeTasks = new Set();
+    let pendingDaemonCommand = false;
+    const activeTaskMap = new Map();
 
     const turnStartIdx = latestUser ? steps.indexOf(latestUser) : Math.max(0, steps.length - 40);
     const turnSteps = steps.slice(Math.max(0, turnStartIdx));
 
     for (const s of turnSteps) {
       if (s.type === "GENERIC" && s.status === "RUNNING" && s.content) {
-        const tm = String(s.content).match(/task id:\s*(?:[a-z0-9-]+\/)?(task-\d+)/i);
-        if (tm) activeTasks.add(tm[1]);
+        const content = String(s.content);
+        const tm = content.match(/task id:\s*(?:[a-z0-9-]+\/)?(task-\d+)/i);
+        if (tm) {
+          const taskId = tm[1];
+          const hasLogFile = /Task logs are available at:/i.test(content);
+          const descMatch = content.match(/Task Description:\s*(.+)/i);
+          const description = (descMatch?.[1] || "").trim().slice(0, 140);
+          const isTimerOrCron = /^(?:Timer|Cron):/i.test(description);
+          const isDaemon =
+            pendingDaemonCommand ||
+            /\b(http\.server|dev\s+server|vite\b|nodemon\b|webpack\b.*--watch|tsc\b.*--watch|tail\s+-f)\b/i.test(description);
+          activeTaskMap.set(taskId, {
+            taskId,
+            isCommandTask: hasLogFile && !isTimerOrCron,
+            isDaemon,
+            startedAtMs: Date.parse(s.created_at || "") || nowMs,
+            description
+          });
+          pendingDaemonCommand = false;
+        }
       } else if (s.type === "SYSTEM_MESSAGE" && s.content) {
         const txt = String(s.content);
         const dm = txt.match(/Task id\s+"?(?:[a-z0-9-]+\/)?(task-\d+)"?\s+(?:finished|was canceled|failed)/i);
-        if (dm) activeTasks.delete(dm[1]);
+        if (dm) activeTaskMap.delete(dm[1]);
       }
 
       for (const tc of parseStepToolCalls(s)) {
@@ -260,7 +290,11 @@ export class TranscriptScanner {
           }
         } else if (tc.name === "manage_task" && tc.args?.Action === "kill" && tc.args?.TaskId) {
           const km = String(tc.args.TaskId).match(/(task-\d+)/i);
-          if (km) activeTasks.delete(km[1]);
+          if (km) activeTaskMap.delete(km[1]);
+        }
+
+        if (tc.name === "run_command") {
+          pendingDaemonCommand = tc.args?.IsDaemon === true || tc.args?.IsDaemon === "true";
         }
 
         if (
@@ -287,8 +321,9 @@ export class TranscriptScanner {
     const askCall = lastTools.find((tc) => tc.name === "ask_question");
     const lastStepHasAskQuestion = Boolean(askCall);
 
-    const activeTaskIds = [...activeTasks];
-    const activeTaskLogs = collectActiveTaskLogs(dirPath, activeTaskIds, nowMs);
+    const activeTaskIds = [...activeTaskMap.keys()];
+    const activeTaskMeta = [...activeTaskMap.values()];
+    const activeTaskLogs = collectActiveTaskLogs(dirPath, activeTaskMeta, nowMs);
     const latestLogMtime = activeTaskLogs.reduce((m, t) => Math.max(m, t.size > 0 ? t.mtimeMs : 0), 0);
 
     const runStartedAtMs = Date.parse(latestUser?.created_at || "") || createdAtMs;
@@ -354,6 +389,7 @@ export class TranscriptScanner {
       terminalError,
       usedUeTool,
       activeTaskIds,
+      activeTaskMeta,
       activeTaskLogs,
       goal: goalShort,
       focusNote: latestFocus || latestStepTitle || "",

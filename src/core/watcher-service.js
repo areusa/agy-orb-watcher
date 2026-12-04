@@ -2,7 +2,7 @@ import { EventEmitter } from "events";
 import fs from "fs";
 import { execFile } from "child_process";
 import { STATUS_META, computeOrbSummary, computeRingGeometry } from "./session-schema.js";
-import { detectSessionAnomalies, evaluateLongRunCheckIn } from "./loop-detector.js";
+import { detectSessionAnomalies, evaluateLongRunCheckIn, evaluateTaskSilentHang } from "./loop-detector.js";
 import { AnnotationStore } from "./annotation-store.js";
 
 /**
@@ -142,6 +142,7 @@ export class WatcherService extends EventEmitter {
     });
 
     const sessions = [];
+    const notifySigById = new Map();
     for (const rec of scanned) {
       const annotation = this.annotationStore.get(settings.annotationsDir, rec.id);
       if (annotation?.archived) {
@@ -205,6 +206,18 @@ export class WatcherService extends EventEmitter {
         Number(annotation?.lastUserViewMs || 0),
         Number(readMap[rec.id] || 0)
       );
+      const taskHangCheck = evaluateTaskSilentHang({
+        status,
+        activeTaskLogs: rec.activeTaskLogs,
+        lastActivityMs,
+        effectiveReadMs,
+        nowMs,
+        taskHangThresholdSec: settings.taskHangThresholdSec ?? 180
+      });
+      if (taskHangCheck.triggered) {
+        status = "waiting";
+      }
+
       const longRunCheck = evaluateLongRunCheckIn({
         status,
         lastActivityMs,
@@ -218,11 +231,16 @@ export class WatcherService extends EventEmitter {
 
       const isUnreadEligible = status === "alert" || status === "waiting" || status === "done";
       // 2.5s grace avoids false unread badges when a turn finishes while the user is actively viewing it
-      const unread = longRunCheck.triggered || (isUnreadEligible && lastActivityMs > effectiveReadMs + 2500);
+      const unread =
+        taskHangCheck.triggered ||
+        longRunCheck.triggered ||
+        (isUnreadEligible && lastActivityMs > effectiveReadMs + 2500);
 
       let note = "";
       if (anomaly) {
         note = anomaly.note;
+      } else if (taskHangCheck.triggered) {
+        note = taskHangCheck.note;
       } else if (longRunCheck.triggered) {
         note = longRunCheck.note;
       } else if (status === "waiting") {
@@ -230,6 +248,15 @@ export class WatcherService extends EventEmitter {
       } else if (status === "running") {
         const focus = (!transcriptFresh && hookState?.lastFocus) || rec.focusNote;
         if (focus) note = `当前阶段：${focus}`;
+      }
+
+      if (taskHangCheck.triggered) {
+        notifySigById.set(
+          rec.id,
+          `waiting:${runStartedAtMs}:TASK_SILENT_HANG:${taskHangCheck.taskId}:${effectiveReadMs}`
+        );
+      } else if (longRunCheck.triggered) {
+        notifySigById.set(rec.id, `waiting:${runStartedAtMs}:LONG_RUN:${effectiveReadMs}`);
       }
 
       const meta = STATUS_META[status] || STATUS_META.idle;
@@ -268,7 +295,7 @@ export class WatcherService extends EventEmitter {
     // Emit notification events only on new alert/waiting transitions
     for (const s of sessions) {
       if (s.status !== "alert" && s.status !== "waiting") continue;
-      const sig = `${s.status}:${s.runStartedAtMs}:${s.note}`;
+      const sig = notifySigById.get(s.id) || `${s.status}:${s.runStartedAtMs}:${s.note}`;
       if (this.lastAlertSignatures.get(s.id) !== sig) {
         this.lastAlertSignatures.set(s.id, sig);
         if (this.latestSnapshot) {

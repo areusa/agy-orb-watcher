@@ -123,6 +123,59 @@ export function detectSessionAnomalies({
 }
 
 /**
+ * Evaluate silent-hang threshold for active non-daemon background command tasks.
+ * Turns a running session into `waiting` when all active command logs stop producing output.
+ */
+export function evaluateTaskSilentHang({
+  status,
+  activeTaskLogs,
+  lastActivityMs,
+  effectiveReadMs,
+  nowMs = Date.now(),
+  taskHangThresholdSec = 180
+}) {
+  if (status !== "running" || taskHangThresholdSec <= 0) {
+    return { triggered: false };
+  }
+
+  const candidates = (activeTaskLogs || []).filter((t) => t && t.isCommandTask !== false && !t.isDaemon);
+  if (candidates.length === 0) {
+    return { triggered: false };
+  }
+
+  if (candidates.some((t) => Number(t.idleSec || 0) < taskHangThresholdSec)) {
+    return { triggered: false };
+  }
+
+  const anchorMs = Math.max(Number(lastActivityMs || 0), Number(effectiveReadMs || 0));
+  if (!(anchorMs > 0 && nowMs - anchorMs >= taskHangThresholdSec * 1000)) {
+    return { triggered: false };
+  }
+
+  let primary = candidates[0];
+  for (const cand of candidates) {
+    if (Number(cand.mtimeMs || 0) > Number(primary.mtimeMs || 0)) {
+      primary = cand;
+    }
+  }
+
+  const mins = Math.max(1, Math.floor(Number(primary.idleSec || 0) / 60));
+  const rawTail = primary.tailLines?.[primary.tailLines.length - 1] || "";
+  const snippet = rawTail.length > 64 ? `${rawTail.slice(0, 64)}…` : rawTail;
+  const taskId = primary.taskId || "task";
+  const note = snippet
+    ? `后台脚本 ${taskId} 已 ${mins} 分钟无输出（疑似卡死）：${snippet}`
+    : `后台脚本 ${taskId} 已 ${mins} 分钟无任何输出（疑似卡死）`;
+
+  return {
+    triggered: true,
+    code: "TASK_SILENT_HANG",
+    taskId,
+    note
+  };
+}
+
+/**
  * Evaluate the 60-minute (configurable) silent long-run check-in threshold.
  * Turns a silent running session into `waiting` until the user views/marks it read.
  */

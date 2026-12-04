@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.1] - 2026-12-05
+
+### Added
+- **Active background-script silent-hang detection (`TASK_SILENT_HANG`)**: Detects non-daemon `run_command` background `task-*.log` entries that stop producing output for `>= 180s` (`taskHangThresholdSec`, default `180` in `state/settings.json`), promotes the session to `waiting` with the stuck task ID and last log line, and automatically restores `running` once marked read or viewed.
+- Explicitly excludes `IsDaemon: true` server/watch tasks and `Timer:` / `Cron:` scheduled waits to avoid false positives, and deduplicates check-in notification signatures so sound/beam alerts fire once per check-in rather than repeating every minute.
+
 ## [1.0.0] - 2026-12-05
 
 ### Added

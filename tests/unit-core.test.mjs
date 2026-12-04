@@ -16,7 +16,12 @@ import {
   computeRingGeometry,
   statusColorFromPalette
 } from "../src/core/session-schema.js";
-import { inspectTaskLog, detectSessionAnomalies, evaluateLongRunCheckIn } from "../src/core/loop-detector.js";
+import {
+  inspectTaskLog,
+  detectSessionAnomalies,
+  evaluateLongRunCheckIn,
+  evaluateTaskSilentHang
+} from "../src/core/loop-detector.js";
 import { spawnSync } from "node:child_process";
 import { ConfigStore, DEFAULT_PALETTE } from "../src/core/config-store.js";
 import { HookStateStore } from "../src/core/hook-state-store.js";
@@ -766,6 +771,238 @@ test("updater: semver, host allowlist, release/branch check, validation, protect
     assert.equal(fs.readFileSync(path.join(rootDir, "sounds", "done.wav"), "utf8"), "CUSTOM_WAV");
     assert.equal(fs.readFileSync(path.join(rootDir, ".git", "HEAD"), "utf8"), "ref: refs/heads/main");
     assert.equal(fs.readFileSync(path.join(rootDir, "node_modules", "marker.txt"), "utf8"), "keep");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("evaluateTaskSilentHang: triggers for stale non-daemon command task, skips daemon/timer, restores on read", () => {
+  const now = Date.now();
+  const baseTask = {
+    taskId: "task-4041",
+    isCommandTask: true,
+    isDaemon: false,
+    mtimeMs: now - 210_000,
+    idleSec: 210,
+    tailLines: ["=== P4 opened demo_asset ==="]
+  };
+
+  // Triggers with tail snippet
+  const res1 = evaluateTaskSilentHang({
+    status: "running",
+    activeTaskLogs: [baseTask],
+    lastActivityMs: now - 210_000,
+    effectiveReadMs: 0,
+    nowMs: now,
+    taskHangThresholdSec: 180
+  });
+  assert.equal(res1.triggered, true);
+  assert.equal(res1.code, "TASK_SILENT_HANG");
+  assert.equal(res1.taskId, "task-4041");
+  assert.match(res1.note, /task-4041.*3 分钟无输出.*=== P4 opened demo_asset ===/);
+
+  // 0-byte / empty tail case
+  const resEmpty = evaluateTaskSilentHang({
+    status: "running",
+    activeTaskLogs: [{ ...baseTask, tailLines: [] }],
+    lastActivityMs: now - 240_000,
+    effectiveReadMs: 0,
+    nowMs: now,
+    taskHangThresholdSec: 180
+  });
+  assert.equal(resEmpty.triggered, true);
+  assert.match(resEmpty.note, /无任何输出/);
+
+  // Restores immediately after effectiveReadMs
+  const resRead = evaluateTaskSilentHang({
+    status: "running",
+    activeTaskLogs: [baseTask],
+    lastActivityMs: now - 210_000,
+    effectiveReadMs: now - 30_000,
+    nowMs: now,
+    taskHangThresholdSec: 180
+  });
+  assert.equal(resRead.triggered, false);
+
+  // Skips daemon and timer/non-command tasks
+  assert.equal(
+    evaluateTaskSilentHang({
+      status: "running",
+      activeTaskLogs: [{ ...baseTask, isDaemon: true }],
+      lastActivityMs: now - 210_000,
+      effectiveReadMs: 0,
+      nowMs: now,
+      taskHangThresholdSec: 180
+    }).triggered,
+    false
+  );
+  assert.equal(
+    evaluateTaskSilentHang({
+      status: "running",
+      activeTaskLogs: [{ ...baseTask, isCommandTask: false }],
+      lastActivityMs: now - 210_000,
+      effectiveReadMs: 0,
+      nowMs: now,
+      taskHangThresholdSec: 180
+    }).triggered,
+    false
+  );
+
+  // Skips if any active command task is still outputting (< threshold) or session had recent activity
+  assert.equal(
+    evaluateTaskSilentHang({
+      status: "running",
+      activeTaskLogs: [baseTask, { taskId: "task-4042", isCommandTask: true, isDaemon: false, mtimeMs: now - 10_000, idleSec: 10, tailLines: [] }],
+      lastActivityMs: now - 210_000,
+      effectiveReadMs: 0,
+      nowMs: now,
+      taskHangThresholdSec: 180
+    }).triggered,
+    false
+  );
+  assert.equal(
+    evaluateTaskSilentHang({
+      status: "running",
+      activeTaskLogs: [baseTask],
+      lastActivityMs: now - 15_000,
+      effectiveReadMs: 0,
+      nowMs: now,
+      taskHangThresholdSec: 180
+    }).triggered,
+    false
+  );
+});
+
+test("WatcherService + TranscriptScanner: detects silent-hung background command task, deduplicates notify, ignores timer/daemon", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hang-e2e-"));
+  const brainDir = path.join(tmpRoot, "brain");
+  const appRoot = path.join(tmpRoot, "app");
+
+  try {
+    // Use existing allowlisted demo UUIDs so sanitize stays clean
+    const sidHung = "11111111-1111-4111-8111-111111111111";
+    const sidTimer = "22222222-2222-4222-8222-222222222222";
+    const sidDaemon = "33333333-3333-4333-8333-333333333333";
+
+    const staleTime = new Date(Date.now() - 210_000);
+    const staleIso = staleTime.toISOString();
+
+    // 1. Hung non-daemon background command task
+    {
+      const dir = path.join(brainDir, sidHung);
+      fs.mkdirSync(path.join(dir, ".system_generated", "logs"), { recursive: true });
+      fs.mkdirSync(path.join(dir, ".system_generated", "tasks"), { recursive: true });
+      const logPath = path.join(dir, ".system_generated", "tasks", "task-4041.log");
+      fs.writeFileSync(logPath, "step 1 ok\n=== P4 opened demo_asset ===\n", "utf8");
+      fs.utimesSync(logPath, staleTime, staleTime);
+
+      const trPath = path.join(dir, ".system_generated", "logs", "transcript.jsonl");
+      const lines = [
+        JSON.stringify({ step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: staleIso, content: "Inspect demo assets" }),
+        JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: staleIso, tool_calls: [{ name: "run_command", args: { CommandLine: "p4 opened", IsDaemon: false } }] }),
+        JSON.stringify({
+          step_index: 3,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: staleIso,
+          content: `Tool is running as a background task with task id: ${sidHung}/task-4041\nTask Description: p4 opened demo\nTask logs are available at: file:///${logPath.replace(/\\/g, "/")}`
+        }),
+        JSON.stringify({ step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: staleIso, content: "Waiting for background task..." })
+      ];
+      fs.writeFileSync(trPath, lines.join("\n") + "\n", "utf8");
+      fs.utimesSync(trPath, staleTime, staleTime);
+    }
+
+    // 2. Schedule timer task (no log / Timer: prefix) -> must stay running
+    {
+      const dir = path.join(brainDir, sidTimer);
+      fs.mkdirSync(path.join(dir, ".system_generated", "logs"), { recursive: true });
+      const trPath = path.join(dir, ".system_generated", "logs", "transcript.jsonl");
+      const lines = [
+        JSON.stringify({ step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: staleIso, content: "Wait 20m" }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: staleIso,
+          content: `Tool is running as a background task with task id: ${sidTimer}/task-29\nTask Description: Timer: 20m, Prompt: report`
+        })
+      ];
+      fs.writeFileSync(trPath, lines.join("\n") + "\n", "utf8");
+      fs.utimesSync(trPath, staleTime, staleTime);
+    }
+
+    // 3. IsDaemon: true server command -> must stay running
+    {
+      const dir = path.join(brainDir, sidDaemon);
+      fs.mkdirSync(path.join(dir, ".system_generated", "logs"), { recursive: true });
+      fs.mkdirSync(path.join(dir, ".system_generated", "tasks"), { recursive: true });
+      const logPath = path.join(dir, ".system_generated", "tasks", "task-88.log");
+      fs.writeFileSync(logPath, "Server listening on 127.0.0.1:18080\n", "utf8");
+      fs.utimesSync(logPath, staleTime, staleTime);
+
+      const trPath = path.join(dir, ".system_generated", "logs", "transcript.jsonl");
+      const lines = [
+        JSON.stringify({ step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: staleIso, content: "Start preview server" }),
+        JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: staleIso, tool_calls: [{ name: "run_command", args: { CommandLine: "node server.js", IsDaemon: true } }] }),
+        JSON.stringify({
+          step_index: 3,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: staleIso,
+          content: `Tool is running as a background task with task id: ${sidDaemon}/task-88\nTask Description: node server.js\nTask logs are available at: file:///${logPath.replace(/\\/g, "/")}`
+        })
+      ];
+      fs.writeFileSync(trPath, lines.join("\n") + "\n", "utf8");
+      fs.utimesSync(trPath, staleTime, staleTime);
+    }
+
+    const cfg = new ConfigStore(appRoot);
+    cfg.saveSettings({
+      brainDir,
+      annotationsDir: path.join(tmpRoot, "annotations"),
+      lookbackHours: 24,
+      taskHangThresholdSec: 180
+    });
+    const svc = new WatcherService({
+      configStore: cfg,
+      hookStateStore: new HookStateStore(appRoot),
+      transcriptScanner: new TranscriptScanner()
+    });
+
+    const notifies = [];
+    svc.on("notify", (evt) => notifies.push(evt.session));
+
+    // Seed initial baseline snapshot (pre-existing stale sessions don't spam on startup unless later transition,
+    // wait: test notification on transition from healthy -> hung across refreshes!)
+    const snap1 = svc.refresh();
+    const sHung1 = snap1.sessions.find((s) => s.id === sidHung);
+    const sTimer1 = snap1.sessions.find((s) => s.id === sidTimer);
+    const sDaemon1 = snap1.sessions.find((s) => s.id === sidDaemon);
+    assert.equal(sHung1?.status, "waiting");
+    assert.equal(sHung1?.unread, true);
+    assert.match(sHung1?.note || "", /task-4041.*=== P4 opened demo_asset ===/);
+    assert.equal(sTimer1?.status, "running");
+    assert.equal(sDaemon1?.status, "running");
+
+    // Simulate user marking read -> restores cleanly to running
+    svc.markRead(sidHung);
+    const snapRead = svc.getSnapshot();
+    const sHungRead = snapRead.sessions.find((s) => s.id === sidHung);
+    assert.equal(sHungRead?.status, "running");
+    assert.equal(sHungRead?.unread, false);
+
+    // Lower threshold to 10s & verify backdating read-state triggers notify ONCE across multiple refreshes
+    cfg.markSessionRead(sidHung, Date.now() - 20_000);
+    // Overwrite read-state directly to simulate time advancing past threshold
+    fs.writeFileSync(cfg.readStatePath, JSON.stringify({ [sidHung]: Date.now() - 120_000 }), "utf8");
+    cfg.saveSettings({ taskHangThresholdSec: 60 });
+    svc.refresh();
+    svc.refresh();
+    assert.equal(notifies.filter((n) => n.id === sidHung).length, 1, "check-in notify fires once even across repeated refreshes");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

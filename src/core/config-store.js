@@ -17,6 +17,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   brainDir: path.join(GEMINI_ROOT, "brain"),
   annotationsDir: path.join(GEMINI_ROOT, "annotations"),
   stallThresholdSec: 3600,
+  taskHangThresholdSec: 180,
   lookbackHours: 2,
   maxSessions: 12,
   pollIntervalMs: 2500,
