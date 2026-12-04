@@ -262,9 +262,25 @@ function downloadArchiveOnce(
       cleanupHandles();
       try { activeReq?.destroy(); } catch {}
       try { activeRes?.destroy(); } catch {}
-      try { activeOut?.destroy(); } catch {}
-      try { fs.unlinkSync(tmpPath); } catch {}
-      reject(err);
+      const finishReject = () => {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        reject(err);
+      };
+      if (activeOut && !activeOut.closed) {
+        const guard = setTimeout(finishReject, 300);
+        activeOut.once("close", () => {
+          clearTimeout(guard);
+          finishReject();
+        });
+        try {
+          activeOut.destroy();
+        } catch {
+          clearTimeout(guard);
+          finishReject();
+        }
+      } else {
+        finishReject();
+      }
     };
 
     const onAbort = () => fail(createCanceledError());

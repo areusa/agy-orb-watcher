@@ -60,6 +60,12 @@ contextBridge.exposeInMainWorld("watcherApi", {
   focusSession: (session) => ipcRenderer.invoke("watcher:focus-session", session),
   openSessionDir: (dirPath) => ipcRenderer.invoke("watcher:open-dir", dirPath),
   setHover: (source, active) => ipcRenderer.send("watcher:set-hover", { source, active }),
+  hoverSession: (sessionId) => ipcRenderer.send("watcher:hover-session", sessionId || null),
+  onHoverSession: (cb) => {
+    const handler = (_event, sessionId) => cb(sessionId || null);
+    ipcRenderer.on("watcher:hover-session", handler);
+    return () => ipcRenderer.removeListener("watcher:hover-session", handler);
+  },
   togglePin: () => ipcRenderer.invoke("watcher:toggle-pin"),
   closePanel: () => ipcRenderer.send("watcher:close-panel"),
   dragStart: serial => ipcRenderer.send("watcher:drag-start", serial),

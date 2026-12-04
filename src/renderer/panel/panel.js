@@ -26,6 +26,14 @@
   let transitionStarted = false;
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const cards = new Map();
+  let hoveredSessionId = null;
+
+  function setHoveredSession(sessionId) {
+    const next = sessionId ? String(sessionId) : null;
+    if (next === hoveredSessionId) return;
+    hoveredSessionId = next;
+    window.watcherApi?.hoverSession?.(next);
+  }
 
   function formatDuration(sec) {
     const s = Math.max(0, Math.floor(sec || 0));
@@ -147,6 +155,9 @@
         if (at !== card) el.sessionList.insertBefore(card, at || null);
       });
     }
+    if (hoveredSessionId && !keep.has(hoveredSessionId)) {
+      setHoveredSession(null);
+    }
     if (focusId && !keep.has(focusId)) {
       const oldIndex = previousIds.indexOf(focusId);
       const next = items[Math.min(oldIndex, items.length - 1)];
@@ -178,7 +189,16 @@
   }
 
   el.frame.addEventListener("mouseenter", () => window.watcherApi?.setHover("panel", true));
-  el.frame.addEventListener("mouseleave", () => window.watcherApi?.setHover("panel", false));
+  el.frame.addEventListener("mouseleave", () => {
+    setHoveredSession(null);
+    window.watcherApi?.setHover("panel", false);
+  });
+
+  el.sessionList.addEventListener("pointerover", (e) => {
+    const card = e.target.closest?.(".session-card");
+    setHoveredSession(card?.dataset?.id || null);
+  });
+  el.sessionList.addEventListener("pointerleave", () => setHoveredSession(null));
 
   el.btnReadAll.addEventListener("click", () => {
     window.watcherApi?.markAllRead();
@@ -253,7 +273,10 @@
     transitionTimer = null;
     transitionStarted = false;
     phase = target === "visible" ? "visible" : "hidden";
-    if (phase === "hidden") stopElapsedTimer();
+    if (phase === "hidden") {
+      setHoveredSession(null);
+      stopElapsedTimer();
+    }
     window.watcherApi?.panelFinished?.(id);
   }
 
@@ -391,6 +414,7 @@
   window.watcherApi?.onPanelExit?.(({ transitionId: id, side, origin, dragFade }) => {
     if (id < transitionId) return;
     phase = "exiting";
+    setHoveredSession(null);
     stopElapsedTimer();
     if (dragFade) {
       transitionId = id;

@@ -11,6 +11,7 @@
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const records = new Map();
   const changing = new Set();
+  let hoveredSessionId = null;
   let initial = true,
     revision = -1,
     frame = 0,
@@ -89,15 +90,44 @@
     const k = ease(Math.max(0, (age - times[i]) / (times[i + 1] - times[i])));
     return [offsets[i] + (offsets[i + 1] - offsets[i]) * k, alphas[i] + (alphas[i + 1] - alphas[i]) * k];
   }
-  function draw(r, now) {
+  function draw(r, now, dt) {
     const moving = sample(r, now);
-    const [offset, alpha] = pulse(r, now);
-    const d = path(40, 40, 32.5 + offset, r.center, r.span);
+    const [pulseOffset, pulseAlpha] = pulse(r, now);
+
+    let hoverMoving = false;
+    if (reduced.matches) {
+      r.hoverVal = r.hoverTarget;
+      r.hoverVel = 0;
+    } else if (r.hoverVal !== r.hoverTarget || r.hoverVel !== 0) {
+      for (let step = 0; step < 4; step++) {
+        r.hoverVel += ((480 * (r.hoverTarget - r.hoverVal) - 28 * r.hoverVel) * dt) / 4;
+        r.hoverVal += (r.hoverVel * dt) / 4;
+      }
+      if (Math.abs(r.hoverVal - r.hoverTarget) < 0.001 && Math.abs(r.hoverVel) < 0.005) {
+        r.hoverVal = r.hoverTarget;
+        r.hoverVel = 0;
+      } else {
+        hoverMoving = true;
+      }
+    }
+
+    const h = Math.max(-0.18, r.hoverVal);
+    const hPos = Math.max(0, h);
+    const radius = 32.5 + pulseOffset + h * 2.35;
+    const d = path(40, 40, radius, r.center, r.span);
+    const outerOpacity = Math.min(1, r.baseOpacity + hPos * (1 - r.baseOpacity));
+    const innerOpacity = Math.min(0.95, r.baseInnerOpacity + hPos * 0.34);
+
     attr(r.outer, "d", d);
+    attr(r.outer, "stroke-width", (4.6 + hPos * 1.15).toFixed(3));
+    attr(r.outer, "stroke-opacity", outerOpacity.toFixed(3));
     attr(r.flash, "d", d);
-    attr(r.flash, "opacity", alpha.toFixed(3));
+    attr(r.flash, "stroke-width", (5 + hPos * 1.6).toFixed(3));
+    attr(r.flash, "opacity", Math.min(1, pulseAlpha + hPos * 0.55).toFixed(3));
     attr(r.inner, "d", path(27, 27, 25.5, r.center, r.span));
-    if (r.removing && !moving) {
+    attr(r.inner, "stroke-opacity", innerOpacity.toFixed(3));
+
+    if (r.removing && !moving && !hoverMoving) {
       r.outer.remove();
       r.inner.remove();
       r.flash.remove();
@@ -105,7 +135,7 @@
       records.delete(r.id);
       return false;
     }
-    return moving || (!reduced.matches && now - r.flashStart < 320);
+    return moving || hoverMoving || (!reduced.matches && now - r.flashStart < 320);
   }
   function wake() {
     if (!frame) frame = requestAnimationFrame(tick);
@@ -116,9 +146,11 @@
     lastTime = now;
     let active = false;
     let pulseVisible = false;
+    let hoverVisible = false;
     for (const r of changing) {
       if (pulse(r, now)[1] > 0) pulseVisible = true;
-      if (draw(r, now)) active = true;
+      if (r.hoverVal > 0.01 || r.hoverTarget > 0) hoverVisible = true;
+      if (draw(r, now, dt)) active = true;
       else changing.delete(r);
     }
     if (now - inputTime > 85 || reduced.matches || gesture) target = [0, 0, 0, 0, 0];
@@ -144,7 +176,7 @@
         cc = 1 + c * k;
       const tx = x * k,
         ty = y * k;
-      const radius = pulseVisible ? 39.5 : records.size ? 35 : 32;
+      const radius = (pulseVisible || hoverVisible) ? 39.5 : records.size ? 35 : 32;
       const rx = radius * Math.hypot(aa, bb),
         ry = radius * Math.hypot(bb, cc);
       const dx = tx + a * k * 37 - bb * 37,
@@ -238,6 +270,11 @@
           flashStart: -Infinity,
           flashOffset: 0,
           flashAlpha: 0,
+          hoverVal: 0,
+          hoverVel: 0,
+          hoverTarget: !initial && seg.id === hoveredSessionId ? 1 : 0,
+          baseOpacity: seg.opacity,
+          baseInnerOpacity: glows.get(seg.id)?.opacity || 0,
           status: seg.status,
         };
         attr(r.flash, "filter", "url(#ring-highlight)");
@@ -280,12 +317,13 @@
         r.start = now;
       }
       r.removing = false;
+      r.baseOpacity = seg.opacity;
+      r.baseInnerOpacity = glows.get(seg.id)?.opacity || 0;
+      r.hoverTarget = r.id === hoveredSessionId ? 1 : 0;
       changing.add(r);
       for (const n of [r.outer, r.flash, r.inner]) attr(n, "stroke", seg.color);
-      attr(r.outer, "stroke-opacity", seg.opacity);
       attr(r.outer, "data-status", seg.status);
       attr(r.outer, "data-span", seg.spanDeg);
-      attr(r.inner, "stroke-opacity", glows.get(seg.id)?.opacity || 0);
     }
     for (const r of records.values())
       if (!seen.has(r.id) && !r.removing) {
@@ -294,6 +332,7 @@
         r.toCenter = r.center;
         r.fromSpan = r.span;
         r.toSpan = 0;
+        r.hoverTarget = 0;
         r.start = now;
         r.removing = true;
         changing.add(r);
@@ -309,6 +348,23 @@
       window.watcherApi.fxSync(fxPayload);
     }
     initial = false;
+    wake();
+  }
+  function setHoveredSession(sessionId) {
+    hoveredSessionId = sessionId ? String(sessionId) : null;
+    for (const r of records.values()) {
+      const nextTarget = !r.removing && r.id === hoveredSessionId ? 1 : 0;
+      if (nextTarget !== r.hoverTarget) {
+        r.hoverTarget = nextTarget;
+        if (reduced.matches) {
+          r.hoverVal = nextTarget;
+          r.hoverVel = 0;
+        } else if (nextTarget === 1) {
+          r.hoverVel = Math.max(r.hoverVel, r.hoverVal > 0.25 ? 4.4 : 2.6);
+        }
+        changing.add(r);
+      }
+    }
     wake();
   }
   function ui(state) {
@@ -402,10 +458,17 @@
   });
   reduced.addEventListener("change", () => {
     target.fill(0);
-    for (const r of records.values()) changing.add(r);
+    for (const r of records.values()) {
+      if (reduced.matches) {
+        r.hoverVal = r.hoverTarget;
+        r.hoverVel = 0;
+      }
+      changing.add(r);
+    }
     wake();
   });
   window.watcherApi?.onSnapshot(snapshot);
+  window.watcherApi?.onHoverSession?.(setHoveredSession);
   window.watcherApi?.onUiState(ui);
   window.watcherApi?.onPlaySfx?.((ev) => window.OrbSfx?.play(ev));
   window.watcherApi?.getInitialState().then((res) => {

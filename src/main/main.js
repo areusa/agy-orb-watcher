@@ -534,6 +534,7 @@ function registerIpc() {
   ipcMain.handle("watcher:reset-orb", () => windowManager.resetOrbToPrimaryBottomRight());
 
   ipcMain.on("watcher:set-hover", (_e, { source, active }) => windowManager.setHover(source, active));
+  ipcMain.on("watcher:hover-session", (_e, sessionId) => windowManager.setHoveredSession(sessionId));
   ipcMain.on("watcher:close-panel", () => windowManager.closePanel());
   ipcMain.on("watcher:drag-start", (_event, serial) => windowManager.startDrag(serial));
   ipcMain.on("watcher:resize-panel", (_e, height) => windowManager.resizePanel(height));

@@ -123,11 +123,16 @@
 
   let ui = { pinned: true, open: true, side: "left" };
   const listeners = [];
+  const hoverListeners = new Set();
 
   window.watcherApi = {
     getInitialState: async () => ({ snapshot: snap, ui }),
     onSnapshot: (cb) => { listeners.push(cb); return () => {}; },
     onUiState: () => () => {},
+    onHoverSession: (cb) => {
+      hoverListeners.add(cb);
+      return () => hoverListeners.delete(cb);
+    },
     markRead: async (id) => {
       snap.sessions = snap.sessions.map((s) => (s.id === id ? { ...s, unread: false } : s));
       snap.orbSummary.unreadCount = snap.sessions.filter((s) => s.unread).length;
@@ -159,6 +164,10 @@
     focusSession: async () => ({ ok: true }),
     openSessionDir: async () => true,
     setHover: () => {},
+    hoverSession: (sessionId) => {
+      const next = sessionId ? String(sessionId) : null;
+      hoverListeners.forEach((fn) => fn(next));
+    },
     togglePin: async () => ({ ...ui, pinned: !ui.pinned }),
     closePanel: () => {},
     dragStart: () => {},

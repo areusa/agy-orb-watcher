@@ -72,18 +72,31 @@ try {
     await page.addInitScript(() => {
       let api;
       const listeners = [];
+      const hoverListeners = [];
       window.__testEmitSnapshot = snapshot => listeners.forEach(listener => listener(snapshot));
+      window.__testEmitHoverSession = id => hoverListeners.forEach(listener => listener(id || null));
+      window.__testSentHoverSessions = [];
       Object.defineProperty(window, 'watcherApi', {
         configurable: true,
         get: () => api,
         set(value) {
           api = value;
           const original = value.onSnapshot;
+          const origOnHover = value.onHoverSession;
+          const origHoverSession = value.hoverSession;
           let pinned = true;
           value.togglePin = async () => ({ pinned: (pinned = !pinned) });
           value.onSnapshot = callback => {
             listeners.push(callback);
             return original(callback);
+          };
+          value.onHoverSession = callback => {
+            hoverListeners.push(callback);
+            return origOnHover ? origOnHover(callback) : () => {};
+          };
+          value.hoverSession = id => {
+            window.__testSentHoverSessions.push(id || null);
+            return origHoverSession ? origHoverSession(id) : undefined;
           };
         }
       });
@@ -315,6 +328,105 @@ try {
     await orb.keyboard.press('Space');
     await orb.waitForTimeout(80);
     assert.equal(await orb.locator('#orb').getAttribute('data-pinned'), afterPointer);
+  });
+
+  await check('panel hover syncs elastic ring bulge, supports rapid sweep & interruption, and settles to zero writes', async () => {
+    const cards = panel.locator('.session-card');
+    const cardIds = await cards.evaluateAll(list => list.map(n => n.dataset.id));
+    assert.ok(cardIds.length >= 3);
+
+    // 1. Panel card pointerover/pointerleave emits matching sessionId
+    await cards.nth(0).hover();
+    await panel.waitForTimeout(20);
+    await cards.nth(1).hover();
+    await panel.waitForTimeout(20);
+    await panel.mouse.move(1, 1);
+    await panel.waitForTimeout(20);
+    const sent = await panel.evaluate(() => window.__testSentHoverSessions);
+    assert.ok(sent.includes(cardIds[0]) && sent.includes(cardIds[1]) && sent.at(-1) === null, JSON.stringify(sent));
+
+    // 2. Rapid sweep + same-segment interruption on orb springs ONLY targeted segments and settles cleanly
+    const res = await orb.evaluate(async ([id0, id1, id2]) => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const base = structuredClone((await window.watcherApi.getInitialState()).snapshot);
+      base.revision = 401;
+      window.__testEmitSnapshot(base);
+      await wait(350);
+
+      const seg0 = document.querySelector(`.ring-segment[data-session-id="${id0}"]`);
+      const seg1 = document.querySelector(`.ring-segment[data-session-id="${id1}"]`);
+      const flash0 = document.querySelector(`.ring-flash[data-session-id="${id0}"]`);
+      const baseD0 = seg0.getAttribute('d');
+      const baseD1 = seg1.getAttribute('d');
+
+      // Rapid sweep across all three + immediate interruption on id0
+      window.__testEmitHoverSession(id0);
+      await wait(24);
+      window.__testEmitHoverSession(id1);
+      await wait(24);
+      window.__testEmitHoverSession(id2);
+      await wait(24);
+      window.__testEmitHoverSession(id0);
+      await wait(85);
+      const midBulge0 = {
+        d: seg0.getAttribute('d'),
+        strokeW: Number(seg0.getAttribute('stroke-width')),
+        flashAlpha: Number(flash0.getAttribute('opacity')),
+        seg1AtMid: seg1.getAttribute('d'),
+        sameNodes: seg0.isConnected && seg1.isConnected
+      };
+
+      // Interrupt mid-flight: release and re-enter same card rapidly
+      window.__testEmitHoverSession(null);
+      await wait(40);
+      const midReleaseD = seg0.getAttribute('d');
+      window.__testEmitHoverSession(id0);
+      await wait(90);
+      const reBulgeW = Number(seg0.getAttribute('stroke-width'));
+
+      // Release and verify settles back to zero DOM writes
+      window.__testEmitHoverSession(null);
+      await wait(650);
+      const observer = new MutationObserver(() => {});
+      observer.observe(document.getElementById('ring-segments'), { subtree: true, attributes: true });
+      await wait(80);
+      const settledWrites = observer.takeRecords().length;
+      observer.disconnect();
+
+      return {
+        baseD0,
+        baseD1,
+        midBulge0,
+        midReleaseD,
+        reBulgeW,
+        finalD0: seg0.getAttribute('d'),
+        finalW0: Number(seg0.getAttribute('stroke-width')),
+        settledWrites
+      };
+    }, cardIds);
+
+    assert.equal(res.midBulge0.sameNodes, true);
+    assert.notEqual(res.midBulge0.d, res.baseD0, 'hovered segment must bulge outward');
+    assert.ok(res.midBulge0.strokeW > 5.0, `expected widened stroke > 5.0, got ${res.midBulge0.strokeW}`);
+    assert.ok(res.midBulge0.flashAlpha > 0.2, `expected flash glow alpha > 0.2, got ${res.midBulge0.flashAlpha}`);
+    assert.ok(res.reBulgeW > 5.0, `re-interrupted same segment must spring outward cleanly, got ${res.reBulgeW}`);
+    assert.equal(res.finalD0, res.baseD0, 'released segment settles back to rest radius');
+    assert.equal(res.settledWrites, 0, 'settled hover state produces zero attribute writes');
+
+    // 3. Reduced motion snaps hover highlight immediately without overshoot
+    await orb.emulateMedia({ reducedMotion: 'reduce' });
+    const red = await orb.evaluate(async (id0) => {
+      window.__testEmitHoverSession(id0);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const seg0 = document.querySelector(`.ring-segment[data-session-id="${id0}"]`);
+      const w = Number(seg0.getAttribute('stroke-width'));
+      window.__testEmitHoverSession(null);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return { hoveredW: w, restW: Number(seg0.getAttribute('stroke-width')) };
+    }, cardIds[0]);
+    await orb.emulateMedia({ reducedMotion: 'no-preference' });
+    assert.ok(Math.abs(red.hoveredW - 5.75) < 0.05 && Math.abs(red.restW - 4.6) < 0.05, JSON.stringify(red));
+    return { sentCount: sent.length, ...res.midBulge0, red };
   });
 
   await orb.screenshot({ path: path.join(output, 'orb-80.png') });

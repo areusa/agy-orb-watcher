@@ -11,6 +11,7 @@ It combines Antigravity Lifecycle Hooks with incremental local transcript & anno
 * **Ambient Floating Orb (`80×80` DIP)**:
   * Strict circular hitbox (`r <= 35px` covering orb core + segmented outer ring); corners outside the circle stay OS-level click-through.
   * Segment-proportion ring arcs (`alert` red, `waiting` amber, `running` violet, `done` slate) with curved concentric radial light-beam bursts (`1300ms` independent fade, short `38px` for running vs. long `168px` for terminal states, parallel rectangle geometry capped at tangent width when arc `> 180°`).
+  * **Synchronized card hover highlight**: Hovering any session card in the panel springs its corresponding ring segment outward with velocity-preserving elastic physics supporting rapid sweeps and repeated interruptions.
   * Real-time unread badge synchronized with both local clicks and Antigravity's native view timestamps (`annotations/*.pbtxt`).
 * **Offline Status & Hard-Evidence Anomaly Detection**:
   * **Waiting states**: Instant detection of blocking `ask_question` prompts (`PreToolUse`), plain-text follow-up questions preserved across `Stop`, and `RequestFeedback: true` plan/artifact approvals; `Stop(terminationReason: "USER_CANCELED" / "TERMINAL_*")` and `status: "CANCELED"` transcript steps immediately settle canceled turns to `done`.

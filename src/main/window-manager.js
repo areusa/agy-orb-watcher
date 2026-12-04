@@ -53,6 +53,7 @@ export class WindowManager {
     this.fxActive = false;
     this.orbIgnoresInput = false;
     this.panelIgnoresInput = true;
+    this.hoveredSessionId = null;
   }
 
   createWindows() {
@@ -262,6 +263,15 @@ export class WindowManager {
     }
   }
 
+  setHoveredSession(sessionId) {
+    const next = sessionId ? String(sessionId) : null;
+    if (next === this.hoveredSessionId) return;
+    this.hoveredSessionId = next;
+    if (this.orbWindow && !this.orbWindow.isDestroyed()) {
+      this.orbWindow.webContents.send("watcher:hover-session", next);
+    }
+  }
+
   setHover() {
     if (!this.orbWindow || this.orbWindow.isDestroyed()) return 120;
     if (this.dragState || this.dragFading) return 32;
@@ -353,6 +363,7 @@ export class WindowManager {
     this.hoverSources.clear();
     clearTimeout(this.closeTimer);
     this.configStore.saveWindowState({ pinned: false });
+    this.setHoveredSession(null);
     this.hidePanel();
   }
 
@@ -430,6 +441,7 @@ export class WindowManager {
 
   hidePanel(dragFade = false) {
     if (!this.panelWindow || this.panelWindow.isDestroyed() || this.panelPhase === "hidden" || (this.panelPhase === "exiting" && !dragFade)) return;
+    this.setHoveredSession(null);
     clearTimeout(this.exitTimer);
     this.panelWindow.setIgnoreMouseEvents(true, { forward: true });
     this.panelIgnoresInput = true;
@@ -498,6 +510,7 @@ export class WindowManager {
       const dy = cur.y - this.dragState.startCursor.y;
       if (!this.dragState.moved && Math.hypot(dx, dy) > 6) {
         this.dragState.moved = true;
+        this.setHoveredSession(null);
         clearTimeout(this.openTimer);
         clearTimeout(this.closeTimer);
         this.openTimer = this.closeTimer = null;

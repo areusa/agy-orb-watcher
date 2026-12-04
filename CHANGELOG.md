@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.4] - 2026-12-05
+
+### Added
+- **Synchronized Card-to-Ring Hover Bulge & Highlight**: Hovering a session card in the expanded panel smoothly pops its matching outer ring segment outward with an underdamped spring (`stiffness: 460, damping: 24`), widens stroke & highlight glow, preserves velocity across rapid sweeps (`card A -> card B -> card C`) and repeated same-card interruptions (`leave -> re-enter`), and snaps cleanly under `prefers-reduced-motion`.
+
 ## [1.0.3] - 2026-12-05
 
 ### Added
