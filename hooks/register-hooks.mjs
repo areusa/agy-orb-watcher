@@ -13,6 +13,7 @@ function buildWatcherHookSpec() {
     enabled: true,
     SessionStart: [{ type: "command", command: cmd, timeout: 5 }],
     PreInvocation: [{ type: "command", command: cmd, timeout: 5 }],
+    PostInvocation: [{ type: "command", command: cmd, timeout: 5 }],
     PreToolUse: [
       {
         matcher: "ask_question|write_file|edit_file|call_mcp_tool",

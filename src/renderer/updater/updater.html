@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
+  <title>检查与更新</title>
+  <link rel="stylesheet" href="../shared/theme.css" />
+  <style>
+    html, body {
+      background: #141414;
+      color: var(--text);
+    }
+
+    .upd-shell {
+      width: 100%;
+      height: 100%;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .upd-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid var(--line);
+      -webkit-app-region: drag;
+    }
+
+    .upd-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      letter-spacing: 0.1px;
+    }
+
+    .upd-close {
+      -webkit-app-region: no-drag;
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--sub);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+    }
+    .upd-close:hover {
+      background: var(--hover);
+      color: var(--text);
+    }
+
+    .upd-body {
+      flex: 1;
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      overflow: hidden;
+    }
+
+    .step-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .step-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: transparent;
+      transition: background 160ms var(--ease-out), opacity 160ms var(--ease-out);
+    }
+
+    .step-row[data-state="active"] {
+      background: var(--hover);
+    }
+    .step-row[data-state="pending"],
+    .step-row[data-state="skipped"] {
+      opacity: 0.56;
+    }
+
+    .step-icon {
+      width: 16px;
+      height: 16px;
+      margin-top: 1px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: var(--sub);
+      transition: color 160ms var(--ease-out);
+    }
+
+    .step-row[data-state="active"] .step-icon {
+      color: var(--focus);
+    }
+    .step-row[data-state="done"] .step-icon {
+      color: #6bc48c;
+    }
+    .step-row[data-state="error"] .step-icon {
+      color: var(--sem-alert);
+    }
+
+    .spin {
+      animation: upd-spin 1s linear infinite;
+    }
+    @keyframes upd-spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .step-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .step-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .step-label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text);
+    }
+
+    .step-detail {
+      font-size: 11.5px;
+      color: var(--sub);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 190px;
+      transition: color 140ms var(--ease-out);
+    }
+
+    .step-row[data-state="error"] .step-detail {
+      color: var(--status-error-text);
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 3px;
+      border-radius: 999px;
+      background: var(--line);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--focus);
+      border-radius: 999px;
+      transition: width 150ms var(--ease-out);
+    }
+
+    .upd-error {
+      margin-top: auto;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--alert-bg);
+      border: 1px solid var(--alert-border);
+      color: var(--status-error-text);
+      font-size: 11.5px;
+      line-height: 1.4;
+      max-height: 54px;
+      overflow-y: auto;
+      word-break: break-word;
+      transition: opacity 160ms var(--ease-out);
+    }
+
+    .upd-footer {
+      padding: 10px 14px 12px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .btn {
+      height: 28px;
+      padding: 0 12px;
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: var(--input);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), opacity 140ms var(--ease-out);
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--hover);
+      border-color: var(--line-hover);
+    }
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .btn-primary {
+      background: var(--focus);
+      border-color: var(--focus);
+      color: #ffffff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: #847ae0;
+      border-color: #847ae0;
+    }
+    .btn-ghost {
+      margin-right: auto;
+      color: var(--sub);
+    }
+    .hidden {
+      display: none !important;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .spin { animation: none; }
+      .step-row, .progress-fill, .btn, .upd-close { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="upd-shell" data-phase="checking">
+    <div class="upd-header">
+      <div class="upd-title" id="upd-title">检查更新</div>
+      <button class="upd-close" id="btn-close-x" title="关闭" aria-label="关闭">
+        <svg class="mc-icon" width="15" height="15"><use href="#mc-close-line"></use></svg>
+      </button>
+    </div>
+
+    <div class="upd-body">
+      <ul class="step-list" id="step-list"></ul>
+      <div class="upd-error hidden" id="upd-error"></div>
+    </div>
+
+    <div class="upd-footer" id="upd-footer"></div>
+  </div>
+
+  <script src="../shared/icons.js"></script>
+  <script src="./updater.js"></script>
+</body>
+</html>

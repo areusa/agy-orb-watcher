@@ -161,10 +161,12 @@ export class WatcherService extends EventEmitter {
         hookState?.terminationReason === "USER_CANCELED" &&
         hookTs > 0 &&
         rec.runStartedAtMs <= hookTs + 1000;
+      const transcriptCanceledCurrentTurn = Boolean(rec.lastStepCanceled && hookTs <= rec.lastActivityMs + 1500);
+      const turnCanceled = userCanceledCurrentTurn || transcriptCanceledCurrentTurn;
 
       // Combine hook live state + transcript ground truth
       let status = rec.inferredStatus;
-      if (userCanceledCurrentTurn) {
+      if (turnCanceled) {
         status = rec.idleSec > 1800 ? "idle" : "done";
       } else if (hookState && !transcriptFresh) {
         if (hookState.status === "waiting") {
@@ -196,7 +198,7 @@ export class WatcherService extends EventEmitter {
       const usedUeTool = Boolean(rec.usedUeTool || hookState?.usedUeTool);
       const effectiveHook = !transcriptFresh ? hookState : { ...hookState, terminationReason: "" };
 
-      const anomaly = userCanceledCurrentTurn
+      const anomaly = turnCanceled
         ? null
         : detectSessionAnomalies({
             status,
@@ -245,6 +247,8 @@ export class WatcherService extends EventEmitter {
       });
       if (pendingReplyCheck.triggered) {
         status = "waiting";
+      } else if (pendingReplyCheck.settledDone) {
+        status = rec.idleSec > 1800 ? "idle" : "done";
       }
 
       const longRunCheck = evaluateLongRunCheckIn({
@@ -285,12 +289,15 @@ export class WatcherService extends EventEmitter {
       if (taskHangCheck.triggered) {
         notifySigById.set(
           rec.id,
-          `waiting:${runStartedAtMs}:TASK_SILENT_HANG:${taskHangCheck.taskId}:${effectiveReadMs}`
+          `waiting:${runStartedAtMs}:TASK_SILENT_HANG:${taskHangCheck.taskId}:${taskHangCheck.cycleAnchorMs}`
         );
       } else if (pendingReplyCheck.triggered) {
-        notifySigById.set(rec.id, `waiting:${runStartedAtMs}:PENDING_REPLY_STALL:${effectiveReadMs}`);
+        notifySigById.set(
+          rec.id,
+          `waiting:${runStartedAtMs}:PENDING_REPLY_STALL:${pendingReplyCheck.cycleAnchorMs}`
+        );
       } else if (longRunCheck.triggered) {
-        notifySigById.set(rec.id, `waiting:${runStartedAtMs}:LONG_RUN:${effectiveReadMs}`);
+        notifySigById.set(rec.id, `waiting:${runStartedAtMs}:LONG_RUN:${longRunCheck.cycleAnchorMs}`);
       }
 
       const meta = STATUS_META[status] || STATUS_META.idle;

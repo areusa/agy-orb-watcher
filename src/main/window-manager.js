@@ -28,6 +28,8 @@ export class WindowManager {
     this.orbWindow = null;
     this.panelWindow = null;
     this.fxWindow = null;
+    this.updaterWindow = null;
+    this.updaterLoaded = false;
 
     const saved = this.configStore.getWindowState();
     this.pinned = Boolean(saved.pinned);
@@ -185,6 +187,7 @@ export class WindowManager {
       clearTimeout(this.hoverTimer);
       this.hoverTimer = null;
       if (this.fxWindow && !this.fxWindow.isDestroyed()) this.fxWindow.destroy();
+      if (this.updaterWindow && !this.updaterWindow.isDestroyed()) this.updaterWindow.destroy();
     });
     const onDisplayChange = () => this.#reclampAll();
     screen.on("display-metrics-changed", onDisplayChange);
@@ -653,6 +656,81 @@ export class WindowManager {
       visible: this.orbWindow.isVisible(),
       bounds: this.orbWindow.getBounds()
     };
+  }
+
+  openUpdaterWindow(initialState = null) {
+    if (this.updaterWindow && !this.updaterWindow.isDestroyed()) {
+      this.updaterWindow.show();
+      this.updaterWindow.focus();
+      if (initialState && this.updaterLoaded) {
+        this.updaterWindow.webContents.send("updater:state", initialState);
+      }
+      return this.updaterWindow;
+    }
+
+    const orbBounds = this.orbWindow && !this.orbWindow.isDestroyed() ? this.orbWindow.getBounds() : null;
+    const center = orbBounds ? { x: orbBounds.x + orbBounds.width / 2, y: orbBounds.y + orbBounds.height / 2 } : null;
+    const displays = screen.getAllDisplays();
+    const display = center ? findTargetDisplay(center, displays) : screen.getPrimaryDisplay();
+    const wa = display.workArea;
+    const width = 380;
+    const height = 330;
+    const x = Math.round(wa.x + (wa.width - width) / 2);
+    const y = Math.round(wa.y + (wa.height - height) / 2);
+
+    this.updaterLoaded = false;
+    this.updaterWindow = new BrowserWindow({
+      x,
+      y,
+      width,
+      height,
+      frame: false,
+      resizable: false,
+      maximizable: false,
+      minimizable: false,
+      fullscreenable: false,
+      skipTaskbar: false,
+      alwaysOnTop: true,
+      show: false,
+      backgroundColor: "#141414",
+      webPreferences: {
+        preload: this.preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false
+      }
+    });
+    this.updaterWindow.once("ready-to-show", () => {
+      if (this.updaterWindow && !this.updaterWindow.isDestroyed()) {
+        this.updaterWindow.show();
+        this.updaterWindow.focus();
+      }
+    });
+    this.updaterWindow.webContents.on("did-finish-load", () => {
+      this.updaterLoaded = true;
+      if (initialState && this.updaterWindow && !this.updaterWindow.isDestroyed()) {
+        this.updaterWindow.webContents.send("updater:state", initialState);
+      }
+    });
+    this.updaterWindow.once("closed", () => {
+      this.updaterWindow = null;
+      this.updaterLoaded = false;
+    });
+    this.updaterWindow.loadFile(path.join(this.rootDir, "src", "renderer", "updater", "updater.html"));
+    return this.updaterWindow;
+  }
+
+  sendUpdaterState(state) {
+    if (this.updaterLoaded && this.updaterWindow && !this.updaterWindow.isDestroyed()) {
+      this.updaterWindow.webContents.send("updater:state", state);
+    }
+  }
+
+  closeUpdaterWindow() {
+    if (this.updaterWindow && !this.updaterWindow.isDestroyed()) {
+      this.updaterWindow.close();
+    }
   }
 
   async captureOrbPng(outPath) {

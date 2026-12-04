@@ -5,6 +5,7 @@ import { inspectTaskLog } from "./loop-detector.js";
 const HEAD_BYTES = 4096;
 const TAIL_WINDOWS = [196608, 524288, 1048576, 2097152];
 const UE_TOOL_ARG_RE = /unreal|uasset|blueprint|niagara|material|wbp_|\/game\//i;
+const CANCELED_STATUSES = new Set(["CANCELED", "CANCELLED", "ABORTED"]);
 
 function readSliceUtf8(filePath, start, length) {
   const fd = fs.openSync(filePath, "r");
@@ -128,6 +129,22 @@ function collectActiveTaskLogs(dirPath, activeTaskEntries, nowMs) {
         isCommandTask: meta.isCommandTask !== false,
         isDaemon: Boolean(meta.isDaemon),
         startedAtMs: Number(meta.startedAtMs || 0),
+        description: meta.description || ""
+      });
+    } else if (meta.isCommandTask !== false && Number(meta.startedAtMs || 0) > 0) {
+      // Command moved to background whose log file has not flushed stdout to disk yet
+      logs.push({
+        logPath,
+        taskId: meta.taskId,
+        mtimeMs: Number(meta.startedAtMs),
+        size: 0,
+        idleSec: Math.max(0, Math.floor((nowMs - Number(meta.startedAtMs)) / 1000)),
+        repeatedLineCount: 0,
+        spamLoop: false,
+        tailLines: [],
+        isCommandTask: true,
+        isDaemon: Boolean(meta.isDaemon),
+        startedAtMs: Number(meta.startedAtMs),
         description: meta.description || ""
       });
     }
@@ -321,6 +338,7 @@ export class TranscriptScanner {
     const askCall = lastTools.find((tc) => tc.name === "ask_question");
     const lastStepHasAskQuestion = Boolean(askCall);
     const awaitingFirstReply = lastStep.type === "USER_INPUT" && lastStep.source === "USER_EXPLICIT";
+    const lastStepCanceled = CANCELED_STATUSES.has(String(lastStep?.status || "").toUpperCase());
 
     const activeTaskIds = [...activeTaskMap.keys()];
     const activeTaskMeta = [...activeTaskMap.values()];
@@ -339,7 +357,9 @@ export class TranscriptScanner {
     let waitingNote = "";
     let terminalError = "";
 
-    if (lastStepHasAskQuestion || lastStep.status === "WAITING" || lastStep.status === "WAITING_FOR_USER") {
+    if (lastStepCanceled) {
+      inferredStatus = idleSec > 1800 ? "idle" : "done";
+    } else if (lastStepHasAskQuestion || lastStep.status === "WAITING" || lastStep.status === "WAITING_FOR_USER") {
       inferredStatus = "waiting";
       waitingNote = askCall ? extractAskQuestionText(askCall) : "等待人工确认后继续执行";
     } else if (lastStep.type === "ERROR_MESSAGE" || (lastStep.status === "ERROR" && lastStep.error)) {
@@ -386,6 +406,7 @@ export class TranscriptScanner {
       idleSec,
       inferredStatus,
       lastStepHasAskQuestion,
+      lastStepCanceled,
       awaitingFirstReply,
       waitingNote,
       terminalError,

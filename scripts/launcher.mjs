@@ -2,13 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { findLatestBackup, restoreBackup } from '../src/core/updater.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const STATE_DIR = path.join(ROOT_DIR, 'state');
+const BACKUP_ROOT = path.join(STATE_DIR, '.update-backup');
 const RUNTIME_PATH = path.join(STATE_DIR, 'runtime.json');
 const LAUNCHER_LOG_PATH = path.join(STATE_DIR, 'launcher.log');
 const MAIN_LOG_PATH = path.join(STATE_DIR, 'main.log');
@@ -180,10 +182,42 @@ function askChoice(promptText) {
   });
 }
 
+async function rollbackLatest() {
+  const backupDir = findLatestBackup(BACKUP_ROOT);
+  if (!backupDir) {
+    console.error('[agy-orb-watcher] 未找到可用的更新备份目录（state/.update-backup）。');
+    process.exitCode = 1;
+    return false;
+  }
+  const stopped = await stopWatcher();
+  if (!stopped) return false;
+  restoreBackup({ rootDir: ROOT_DIR, backupDir });
+  spawnSync(process.execPath, [path.join(ROOT_DIR, 'hooks', 'register-hooks.mjs')], {
+    cwd: ROOT_DIR,
+    windowsHide: true
+  });
+  logEvent(`Manually rolled back from ${backupDir}`);
+  console.log(`[agy-orb-watcher] 已从备份恢复：${path.basename(backupDir)}`);
+  return startWatcher();
+}
+
 async function runInteractive() {
+  const latestBak = findLatestBackup(BACKUP_ROOT);
   const existing = await probeInstance();
   if (!existing.running) {
-    await startWatcher();
+    if (!latestBak) {
+      await startWatcher();
+      return;
+    }
+    console.log('\n[agy-orb-watcher] 当前未运行，检测到历史更新备份:', path.basename(latestBak));
+    console.log('  [1] 正常启动当前版本（默认回车）');
+    console.log('  [2] 从最近备份恢复上一版本并启动');
+    const c = await askChoice('请选择操作 [1/2] (默认 1): ');
+    if (c === '2') {
+      await rollbackLatest();
+    } else {
+      await startWatcher();
+    }
     return;
   }
   console.log(
@@ -192,7 +226,8 @@ async function runInteractive() {
   console.log('  [1] 显示并置顶悬浮球（默认回车）');
   console.log('  [2] 停止当前监视器');
   console.log('  [3] 重启监视器');
-  const choice = await askChoice('请选择操作 [1/2/3] (默认 1): ');
+  if (latestBak) console.log(`  [4] 从最近备份恢复上一版本 (${path.basename(latestBak)})`);
+  const choice = await askChoice(latestBak ? '请选择操作 [1/2/3/4] (默认 1): ' : '请选择操作 [1/2/3] (默认 1): ');
   if (choice === '' || choice === '1') {
     await httpRequest(existing.port, 'POST', '/api/show', 1500);
     console.log('[agy-orb-watcher] 已显示并置顶悬浮球。');
@@ -201,6 +236,8 @@ async function runInteractive() {
   } else if (choice === '3') {
     const ok = await stopWatcher();
     if (ok) await startWatcher();
+  } else if (choice === '4' && latestBak) {
+    await rollbackLatest();
   } else {
     console.log('[agy-orb-watcher] 无效选项，未执行更改。');
   }
@@ -208,6 +245,10 @@ async function runInteractive() {
 
 async function main() {
   const args = new Set(process.argv.slice(2));
+  if (args.has('--rollback')) {
+    await rollbackLatest();
+    return;
+  }
   if (args.has('--status')) {
     const existing = await probeInstance();
     console.log(JSON.stringify(existing, null, 2));

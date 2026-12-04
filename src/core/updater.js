@@ -43,6 +43,42 @@ const REQUIRED_ENTRY_FILES = Object.freeze([
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9.-]+)?$/;
+const RETRYABLE_FS_ERRORS = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function retrySync(fn, attempts = 5, delayMs = 250) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return fn();
+    } catch (err) {
+      lastErr = err;
+      if (!RETRYABLE_FS_ERRORS.has(err?.code) || i === attempts - 1) throw err;
+      sleepSync(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
+function createCanceledError() {
+  const err = new Error("已取消更新");
+  err.code = "UPDATE_CANCELED";
+  return err;
+}
 
 export function parseGithubRepo(repo) {
   const clean = String(repo || "").trim();
@@ -80,11 +116,16 @@ export async function checkForUpdates({
   currentVersion,
   githubToken = "",
   apiBaseUrl = "https://api.github.com",
-  fetchImpl = fetch
+  fetchImpl = fetch,
+  signal = null,
+  timeoutMs = 12000
 }) {
   const cleanRepo = parseGithubRepo(repo);
   if (!cleanRepo) {
     return { ok: false, hasUpdate: false, currentVersion, error: "无效的 GitHub 仓库格式（应为 owner/repo）" };
+  }
+  if (signal?.aborted) {
+    return { ok: false, canceled: true, hasUpdate: false, currentVersion, error: "已取消检查更新" };
   }
 
   const headers = {
@@ -95,88 +136,153 @@ export async function checkForUpdates({
     headers.Authorization = `Bearer ${githubToken}`;
   }
 
-  const releaseUrl = `${apiBaseUrl.replace(/\/$/, "")}/repos/${cleanRepo}/releases/latest`;
-  let res;
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs) : null;
+  const onParentAbort = () => ac.abort();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  const cleanupSignal = () => {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", onParentAbort);
+  };
+
   try {
-    res = await fetchImpl(releaseUrl, { headers });
-  } catch (err) {
-    return { ok: false, hasUpdate: false, currentVersion, error: `连接 GitHub 失败：${err?.message || err}` };
-  }
-
-  if (res.ok) {
-    const data = await res.json();
-    const tag = String(data.tag_name || "").trim();
-    const latestVersion = tag.replace(/^v/i, "");
-    const assets = Array.isArray(data.assets) ? data.assets : [];
-    const zipAsset = assets.find((a) => /\.zip$/i.test(String(a?.name || "")) && isAllowedUpdateUrl(a?.browser_download_url));
-    const rawZipUrl =
-      zipAsset?.browser_download_url ||
-      (isAllowedUpdateUrl(data.zipball_url) ? data.zipball_url : `https://github.com/${cleanRepo}/archive/refs/tags/${tag}.zip`);
-
-    return {
-      ok: true,
-      hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
-      currentVersion,
-      latestVersion,
-      source: "release",
-      releaseName: data.name || tag,
-      releaseNotes: String(data.body || "").trim(),
-      htmlUrl: data.html_url || `https://github.com/${cleanRepo}/releases`,
-      downloadUrl: rawZipUrl
-    };
-  }
-
-  if (res.status === 404) {
-    // Fallback to default branch package.json when no formal Release tag exists yet
-    const pkgUrl = `${apiBaseUrl.replace(/\/$/, "")}/repos/${cleanRepo}/contents/package.json?ref=main`;
+    const releaseUrl = `${apiBaseUrl.replace(/\/$/, "")}/repos/${cleanRepo}/releases/latest`;
+    let res;
     try {
-      const pkgRes = await fetchImpl(pkgUrl, { headers });
-      if (pkgRes.ok) {
-        const meta = await pkgRes.json();
-        const decoded = Buffer.from(String(meta.content || ""), "base64").toString("utf8");
-        const remotePkg = JSON.parse(decoded);
-        const latestVersion = String(remotePkg.version || "").trim().replace(/^v/i, "");
-        return {
-          ok: true,
-          hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
-          currentVersion,
-          latestVersion,
-          source: "branch",
-          releaseName: `main (v${latestVersion})`,
-          releaseNotes: "从 GitHub main 分支检测到的最新提交版本。",
-          htmlUrl: `https://github.com/${cleanRepo}`,
-          downloadUrl: `https://github.com/${cleanRepo}/archive/refs/heads/main.zip`
-        };
-      }
-      if (pkgRes.status === 404) {
-        return {
-          ok: false,
-          hasUpdate: false,
-          currentVersion,
-          error: `仓库 ${cleanRepo} 暂无公开 Release 或可访问版本（私有仓库需在 state/settings.json 配置 githubToken）`
-        };
-      }
-      return { ok: false, hasUpdate: false, currentVersion, error: `GitHub API 返回 HTTP ${pkgRes.status}` };
+      res = await fetchImpl(releaseUrl, { headers, signal: ac.signal });
     } catch (err) {
-      return { ok: false, hasUpdate: false, currentVersion, error: `读取仓库版本失败：${err?.message || err}` };
+      if (signal?.aborted) {
+        return { ok: false, canceled: true, hasUpdate: false, currentVersion, error: "已取消检查更新" };
+      }
+      if (timedOut) {
+        return { ok: false, hasUpdate: false, currentVersion, error: "检查更新超时，请检查网络连接或代理设置" };
+      }
+      return { ok: false, hasUpdate: false, currentVersion, error: `连接 GitHub 失败：${err?.message || err}` };
     }
-  }
 
-  return { ok: false, hasUpdate: false, currentVersion, error: `GitHub API 返回 HTTP ${res.status}` };
+    if (res.ok) {
+      const data = await res.json();
+      const tag = String(data.tag_name || "").trim();
+      const latestVersion = tag.replace(/^v/i, "");
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+      const zipAsset = assets.find((a) => /\.zip$/i.test(String(a?.name || "")) && isAllowedUpdateUrl(a?.browser_download_url));
+      const rawZipUrl =
+        zipAsset?.browser_download_url ||
+        (isAllowedUpdateUrl(data.zipball_url) ? data.zipball_url : `https://github.com/${cleanRepo}/archive/refs/tags/${tag}.zip`);
+
+      return {
+        ok: true,
+        hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
+        currentVersion,
+        latestVersion,
+        source: "release",
+        releaseName: data.name || tag,
+        releaseNotes: String(data.body || "").trim(),
+        htmlUrl: data.html_url || `https://github.com/${cleanRepo}/releases`,
+        downloadUrl: rawZipUrl
+      };
+    }
+
+    if (res.status === 404) {
+      // Fallback to default branch package.json when no formal Release tag exists yet
+      const pkgUrl = `${apiBaseUrl.replace(/\/$/, "")}/repos/${cleanRepo}/contents/package.json?ref=main`;
+      try {
+        const pkgRes = await fetchImpl(pkgUrl, { headers, signal: ac.signal });
+        if (pkgRes.ok) {
+          const meta = await pkgRes.json();
+          const decoded = Buffer.from(String(meta.content || ""), "base64").toString("utf8");
+          const remotePkg = JSON.parse(decoded);
+          const latestVersion = String(remotePkg.version || "").trim().replace(/^v/i, "");
+          return {
+            ok: true,
+            hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
+            currentVersion,
+            latestVersion,
+            source: "branch",
+            releaseName: `main (v${latestVersion})`,
+            releaseNotes: "从 GitHub main 分支检测到的最新提交版本。",
+            htmlUrl: `https://github.com/${cleanRepo}`,
+            downloadUrl: `https://github.com/${cleanRepo}/archive/refs/heads/main.zip`
+          };
+        }
+        if (pkgRes.status === 404) {
+          return {
+            ok: false,
+            hasUpdate: false,
+            currentVersion,
+            error: `仓库 ${cleanRepo} 暂无公开 Release 或可访问版本（私有仓库需在 state/settings.json 配置 githubToken）`
+          };
+        }
+        return { ok: false, hasUpdate: false, currentVersion, error: `GitHub API 返回 HTTP ${pkgRes.status}` };
+      } catch (err) {
+        if (signal?.aborted) {
+          return { ok: false, canceled: true, hasUpdate: false, currentVersion, error: "已取消检查更新" };
+        }
+        if (timedOut) {
+          return { ok: false, hasUpdate: false, currentVersion, error: "读取仓库版本超时，请检查网络连接" };
+        }
+        return { ok: false, hasUpdate: false, currentVersion, error: `读取仓库版本失败：${err?.message || err}` };
+      }
+    }
+
+    return { ok: false, hasUpdate: false, currentVersion, error: `GitHub API 返回 HTTP ${res.status}` };
+  } finally {
+    cleanupSignal();
+  }
 }
 
-export function downloadArchiveSafe(
+function downloadArchiveOnce(
   urlStr,
   destPath,
-  { githubToken = "", maxBytes = 50 * 1024 * 1024, timeoutMs = 30000, allowLocalhost = false } = {}
+  { githubToken = "", maxBytes = 50 * 1024 * 1024, idleTimeoutMs = 20000, totalTimeoutMs = 90000, signal = null, onProgress = null, attempt = 1, allowLocalhost = false } = {}
 ) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createCanceledError());
+      return;
+    }
+
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
     const tmpPath = `${destPath}.tmp`;
+    let activeReq = null;
+    let activeRes = null;
+    let activeOut = null;
+    let settled = false;
+
+    const cleanupHandles = () => {
+      clearTimeout(totalTimer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupHandles();
+      try { activeReq?.destroy(); } catch {}
+      try { activeRes?.destroy(); } catch {}
+      try { activeOut?.destroy(); } catch {}
+      try { fs.unlinkSync(tmpPath); } catch {}
+      reject(err);
+    };
+
+    const onAbort = () => fail(createCanceledError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const totalTimer = totalTimeoutMs > 0
+      ? setTimeout(() => fail(new Error("下载更新包总耗时超时，请重试或改用本地 .zip 安装")), totalTimeoutMs)
+      : null;
 
     const requestHop = (currentUrl, hopsLeft) => {
+      if (signal?.aborted) {
+        fail(createCanceledError());
+        return;
+      }
       if (!isAllowedUpdateUrl(currentUrl, { allowLocalhost })) {
-        reject(new Error(`Rejected non-allowlisted download host: ${currentUrl}`));
+        const err = new Error(`Rejected non-allowlisted download host: ${currentUrl}`);
+        err.nonRetryable = true;
+        fail(err);
         return;
       }
 
@@ -187,11 +293,14 @@ export function downloadArchiveSafe(
         headers.Authorization = `Bearer ${githubToken}`;
       }
 
-      const req = client.request(parsed, { method: "GET", headers, timeout: timeoutMs }, (res) => {
+      const req = client.request(parsed, { method: "GET", headers, timeout: idleTimeoutMs }, (res) => {
+        activeRes = res;
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
           res.resume();
           if (hopsLeft <= 0) {
-            reject(new Error("Too many redirects while downloading update archive"));
+            const err = new Error("Too many redirects while downloading update archive");
+            err.nonRetryable = true;
+            fail(err);
             return;
           }
           const nextUrl = new URL(res.headers.location, parsed).toString();
@@ -201,31 +310,51 @@ export function downloadArchiveSafe(
 
         if (res.statusCode !== 200) {
           res.resume();
-          reject(new Error(`Download failed with HTTP ${res.statusCode}`));
+          const err = new Error(`Download failed with HTTP ${res.statusCode}`);
+          if (res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 408 && res.statusCode !== 429) {
+            err.nonRetryable = true;
+          }
+          fail(err);
           return;
         }
 
-        let total = 0;
+        const totalBytes = Number(res.headers["content-length"] || 0);
+        let receivedBytes = 0;
+        let lastEmitMs = 0;
         const out = fs.createWriteStream(tmpPath);
-        const fail = (err) => {
-          out.destroy();
-          try { fs.unlinkSync(tmpPath); } catch {}
-          reject(err);
+        activeOut = out;
+
+        const emitProgress = (force = false) => {
+          if (typeof onProgress !== "function") return;
+          const now = Date.now();
+          if (!force && now - lastEmitMs < 100) return;
+          lastEmitMs = now;
+          const percent = totalBytes > 0 ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : null;
+          onProgress({ receivedBytes, totalBytes, percent, attempt });
         };
 
+        emitProgress(true);
+
         res.on("data", (chunk) => {
-          total += chunk.length;
-          if (total > maxBytes) {
-            res.destroy();
-            fail(new Error(`Update archive exceeds max allowed size (${maxBytes} bytes)`));
+          receivedBytes += chunk.length;
+          if (receivedBytes > maxBytes) {
+            const err = new Error(`Update archive exceeds max allowed size (${maxBytes} bytes)`);
+            err.nonRetryable = true;
+            fail(err);
+            return;
           }
+          emitProgress(false);
         });
         res.on("error", fail);
         out.on("error", fail);
         out.on("finish", () => {
+          if (settled) return;
           try {
             fs.renameSync(tmpPath, destPath);
-            resolve({ path: destPath, bytes: total });
+            emitProgress(true);
+            settled = true;
+            cleanupHandles();
+            resolve({ path: destPath, bytes: receivedBytes });
           } catch (err) {
             fail(err);
           }
@@ -233,16 +362,127 @@ export function downloadArchiveSafe(
         res.pipe(out);
       });
 
-      req.on("timeout", () => {
-        req.destroy();
-        reject(new Error("Timed out downloading update archive"));
-      });
-      req.on("error", reject);
+      activeReq = req;
+      req.on("timeout", () => fail(new Error("下载更新包连接超时（长时间无响应）")));
+      req.on("error", fail);
       req.end();
     };
 
     requestHop(urlStr, 5);
   });
+}
+
+export async function downloadArchiveSafe(
+  urlStr,
+  destPath,
+  {
+    githubToken = "",
+    maxBytes = 50 * 1024 * 1024,
+    timeoutMs,
+    idleTimeoutMs = 20000,
+    totalTimeoutMs = 90000,
+    retries = 2,
+    signal = null,
+    onProgress = null,
+    allowLocalhost = false
+  } = {}
+) {
+  const effectiveIdle = Number.isFinite(timeoutMs) ? timeoutMs : idleTimeoutMs;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= Math.max(1, retries + 1); attempt++) {
+    try {
+      return await downloadArchiveOnce(urlStr, destPath, {
+        githubToken,
+        maxBytes,
+        idleTimeoutMs: effectiveIdle,
+        totalTimeoutMs,
+        signal,
+        onProgress,
+        attempt,
+        allowLocalhost
+      });
+    } catch (err) {
+      lastErr = err;
+      if (err?.code === "UPDATE_CANCELED" || signal?.aborted || err?.nonRetryable || attempt > retries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 600 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
+export function preflightUpdateCheck(rootDir) {
+  const stateDir = path.join(rootDir, "state");
+  const pkgPath = path.join(rootDir, "package.json");
+
+  for (const dir of [rootDir, stateDir]) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const probe = path.join(dir, `.preflight-${process.pid}-${Date.now()}.tmp`);
+      fs.writeFileSync(probe, "ok", "utf8");
+      fs.unlinkSync(probe);
+    } catch (err) {
+      return { ok: false, error: `目录无写入权限 (${dir})：${err?.code || err?.message || err}` };
+    }
+  }
+
+  try {
+    if (fs.existsSync(pkgPath)) {
+      fs.accessSync(pkgPath, fs.constants.W_OK);
+    }
+  } catch (err) {
+    return { ok: false, error: `核心文件只读或无写入权限 (${pkgPath})：${err?.code || err?.message || err}` };
+  }
+
+  return { ok: true };
+}
+
+export function acquireUpdateLock(stateDir, pid = process.pid, maxStaleMs = 5 * 60 * 1000) {
+  fs.mkdirSync(stateDir, { recursive: true });
+  const lockPath = path.join(stateDir, ".update.lock");
+
+  if (fs.existsSync(lockPath)) {
+    try {
+      const cur = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      const ageMs = Date.now() - Number(cur?.createdAtMs || 0);
+      if (cur?.pid && cur.pid !== pid && isPidAlive(Number(cur.pid)) && ageMs < maxStaleMs) {
+        throw new Error(`已有更新进程正在运行 (PID=${cur.pid})`);
+      }
+    } catch (err) {
+      if (String(err?.message || "").includes("已有更新进程正在运行")) throw err;
+    }
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
+
+  fs.writeFileSync(lockPath, JSON.stringify({ pid, createdAtMs: Date.now() }) + "\n", { flag: "wx" });
+  return lockPath;
+}
+
+export function releaseUpdateLock(stateDir, pid = process.pid) {
+  const lockPath = path.join(stateDir, ".update.lock");
+  if (!fs.existsSync(lockPath)) return;
+  try {
+    const cur = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (!cur?.pid || cur.pid === pid) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
+}
+
+export function findLatestBackup(backupRootDir) {
+  if (!fs.existsSync(backupRootDir)) return null;
+  const dirs = fs.readdirSync(backupRootDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => {
+      const full = path.join(backupRootDir, d.name);
+      return { name: d.name, full, mtimeMs: fs.statSync(full).mtimeMs };
+    })
+    .filter((d) => fs.existsSync(path.join(d.full, "package.json")) || fs.existsSync(path.join(d.full, "src")))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return dirs[0]?.full || null;
 }
 
 function walkVerifyNoSymlinks(baseDir, currentDir) {
@@ -317,7 +557,7 @@ function copyEntry(src, dst) {
   if (st.isSymbolicLink()) {
     throw new Error(`Refusing to copy symlink: ${src}`);
   }
-  fs.cpSync(src, dst, { recursive: st.isDirectory(), force: true });
+  retrySync(() => fs.cpSync(src, dst, { recursive: st.isDirectory(), force: true }));
 }
 
 export function restoreBackup({ rootDir, backupDir }) {
@@ -329,15 +569,15 @@ export function restoreBackup({ rootDir, backupDir }) {
     const tmpOld = path.join(rootDir, `.rollback-old-${path.basename(rel)}-${process.pid}`);
     if (fs.existsSync(bakItem)) {
       if (fs.existsSync(targetItem)) {
-        fs.renameSync(targetItem, tmpOld);
+        retrySync(() => fs.renameSync(targetItem, tmpOld));
       }
       copyEntry(bakItem, targetItem);
       if (fs.existsSync(tmpOld)) {
-        fs.rmSync(tmpOld, { recursive: true, force: true });
+        retrySync(() => fs.rmSync(tmpOld, { recursive: true, force: true }));
       }
       restored.push(rel);
     } else if (fs.existsSync(targetItem)) {
-      fs.rmSync(targetItem, { recursive: true, force: true });
+      retrySync(() => fs.rmSync(targetItem, { recursive: true, force: true }));
     }
   }
   return restored;
@@ -369,10 +609,10 @@ export function applyWhitelistedUpdate({ rootDir, sourceDir, backupDir, _injectF
       pendingTemps.push(tmpItem);
 
       if (fs.existsSync(targetItem)) {
-        fs.renameSync(targetItem, oldItem);
+        retrySync(() => fs.renameSync(targetItem, oldItem));
         oldStashes.push({ oldItem, targetItem });
       }
-      fs.renameSync(tmpItem, targetItem);
+      retrySync(() => fs.renameSync(tmpItem, targetItem));
 
       if (_injectFailureAfter && rel === _injectFailureAfter) {
         throw new Error(`Injected failure after ${rel}`);
@@ -380,14 +620,14 @@ export function applyWhitelistedUpdate({ rootDir, sourceDir, backupDir, _injectF
     }
 
     for (const { oldItem } of oldStashes) {
-      fs.rmSync(oldItem, { recursive: true, force: true });
+      retrySync(() => fs.rmSync(oldItem, { recursive: true, force: true }));
     }
   } catch (err) {
     for (const tmpItem of pendingTemps) {
-      try { fs.rmSync(tmpItem, { recursive: true, force: true }); } catch {}
+      try { retrySync(() => fs.rmSync(tmpItem, { recursive: true, force: true })); } catch {}
     }
     for (const { oldItem } of oldStashes) {
-      try { fs.rmSync(oldItem, { recursive: true, force: true }); } catch {}
+      try { retrySync(() => fs.rmSync(oldItem, { recursive: true, force: true })); } catch {}
     }
     restoreBackup({ rootDir, backupDir });
     const wrapped = new Error(`Update failed and rolled back: ${err?.message || err}`);

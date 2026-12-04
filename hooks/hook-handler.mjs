@@ -10,6 +10,12 @@ const TERMINAL_ERROR_REASONS = new Set([
   "MAX_FORCED_INVOCATIONS",
   "MAX_TOKEN_BUDGET_EXCEEDED"
 ]);
+const TERMINAL_DONE_REASONS = new Set([
+  "USER_CANCELED",
+  "TERMINAL_STEP_TYPE",
+  "TERMINAL_CUSTOM_HOOK",
+  "INJECTED_RESPONSE"
+]);
 
 function readJsonSafe(filePath, fallback) {
   try {
@@ -145,6 +151,8 @@ async function main() {
       next.pendingFeedback = false;
       next.usedUeTool = false;
     }
+  } else if (eventName === "PostInvocation") {
+    next.status = prev.status === "waiting" ? "waiting" : "running";
   } else if (eventName === "PreToolUse") {
     const tool = payload.toolCall || {};
     const name = tool.name || "";
@@ -210,7 +218,7 @@ async function main() {
 
     if (TERMINAL_ERROR_REASONS.has(reason)) {
       next.status = "alert";
-    } else if (reason === "USER_CANCELED") {
+    } else if (TERMINAL_DONE_REASONS.has(reason)) {
       next.status = "done";
       next.waitingNote = "";
       next.pendingFeedback = false;

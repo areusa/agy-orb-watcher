@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.3] - 2026-12-05
+
+### Added
+- **Cancelable 5-step Live Updater Modal (`src/renderer/updater/`)**: Replaces fragmented alert dialogs with a dedicated compact dark modal displaying exact real-time step progress (`检查远端版本` -> `权限与环境预检` -> `下载更新包` -> `解压与安全校验` -> `备份并切换重启`), live download percentage/MB bar, immediate cancellation with `.tmp` cleanup, retry, and **local `.zip` offline install** fallback.
+- **Hardened Update Resilience**: Added `12s` check timeout, `20s` socket-idle + `90s` total download timeout with 2 automatic retries, `preflightUpdateCheck` before stopping the running app, `state/.update.lock` mutex with stale dead-PID recovery, verified-PID shutdown wait + `EBUSY`/`EPERM` filesystem swap retries, startup rollback notification via `state/last-update-result.json`, and `scripts/launcher.mjs --rollback` / interactive `[4]` backup restore.
+- **Complete 6-Hook & Synthesized Unflushed Task Log Coverage**: Registers official `PostInvocation` hook in `hooks/register-hooks.mjs`, handles `TERMINAL_STEP_TYPE` / `TERMINAL_CUSTOM_HOOK` / `INJECTED_RESPONSE` Stop reasons, and synthesizes 0-byte active command task trackers when Antigravity has not yet flushed stdout to `task-*.log`.
+
+### Fixed
+- **Transcript `status: "CANCELED"` Immediate Stop Detection**: Recognizes `CANCELED` / `CANCELLED` / `ABORTED` terminal steps directly in [transcript-scanner.js](src/core/transcript-scanner.js) and [watcher-service.js](src/core/watcher-service.js) even when Antigravity cancels step 1 before emitting a `Stop` hook.
+- **Glancing-Safe Check-In Countdowns (`computeDueAnchor`)**: Viewing a conversation *before* a 3m / 10m / 60m check-in expires no longer silently resets the countdown timer.
+- **Bare `USER_INPUT` Settles to `done` Once Acknowledged**: After a 10-minute `PENDING_REPLY_STALL` check-in fires and is marked read or viewed, the session settles cleanly to `done` instead of snapping back to fake `running` until a new model response or user turn begins.
+
 ## [1.0.2] - 2026-12-05
 
 ### Added

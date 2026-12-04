@@ -122,6 +122,25 @@ export function detectSessionAnomalies({
   return null;
 }
 
+function computeDueAnchor(lastActivityMs, effectiveReadMs, thresholdSec, nowMs) {
+  const baseMs = Number(lastActivityMs || 0);
+  if (!(baseMs > 0) || thresholdSec <= 0) {
+    return { due: false, acknowledgedAfterDue: false, cycleAnchorMs: 0 };
+  }
+  const thresholdMs = thresholdSec * 1000;
+  const firstDueMs = baseMs + thresholdMs;
+  const readMs = Number(effectiveReadMs || 0);
+  const acknowledgedAfterDue = readMs >= firstDueMs;
+  // Glancing at a session BEFORE its threshold expires never resets the countdown;
+  // acknowledging AFTER the alert fires shifts the cycle anchor to effectiveReadMs.
+  const effectiveBaseMs = acknowledgedAfterDue ? readMs : baseMs;
+  return {
+    due: nowMs - effectiveBaseMs >= thresholdMs,
+    acknowledgedAfterDue,
+    cycleAnchorMs: effectiveBaseMs
+  };
+}
+
 /**
  * Evaluate silent-hang threshold for active non-daemon background command tasks.
  * Turns a running session into `waiting` when all active command logs stop producing output.
@@ -147,8 +166,8 @@ export function evaluateTaskSilentHang({
     return { triggered: false };
   }
 
-  const anchorMs = Math.max(Number(lastActivityMs || 0), Number(effectiveReadMs || 0));
-  if (!(anchorMs > 0 && nowMs - anchorMs >= taskHangThresholdSec * 1000)) {
+  const { due, cycleAnchorMs } = computeDueAnchor(lastActivityMs, effectiveReadMs, taskHangThresholdSec, nowMs);
+  if (!due) {
     return { triggered: false };
   }
 
@@ -171,13 +190,15 @@ export function evaluateTaskSilentHang({
     triggered: true,
     code: "TASK_SILENT_HANG",
     taskId,
+    cycleAnchorMs,
     note
   };
 }
 
 /**
  * Evaluate silent-hang threshold when a bare user input has received no model response yet.
- * Turns a running session into `waiting` after `pendingReplyThresholdSec` (e.g. reverted or stalled first turn).
+ * Turns a running session into `waiting` after `pendingReplyThresholdSec`, and settles to `done`
+ * once acknowledged after due (preventing reverted turns from snapping back to running).
  */
 export function evaluatePendingReplyCheck({
   status,
@@ -188,18 +209,28 @@ export function evaluatePendingReplyCheck({
   pendingReplyThresholdSec = 600
 }) {
   if (status !== "running" || !awaitingFirstReply || pendingReplyThresholdSec <= 0) {
-    return { triggered: false };
+    return { triggered: false, settledDone: false };
   }
-  const anchorMs = Math.max(Number(lastActivityMs || 0), Number(effectiveReadMs || 0));
-  if (anchorMs > 0 && nowMs - anchorMs >= pendingReplyThresholdSec * 1000) {
-    const mins = Math.max(1, Math.floor((nowMs - Number(lastActivityMs || anchorMs)) / 60000));
+  const { due, acknowledgedAfterDue, cycleAnchorMs } = computeDueAnchor(
+    lastActivityMs,
+    effectiveReadMs,
+    pendingReplyThresholdSec,
+    nowMs
+  );
+  if (acknowledgedAfterDue) {
+    return { triggered: false, settledDone: true, cycleAnchorMs };
+  }
+  if (due) {
+    const mins = Math.max(1, Math.floor((nowMs - Number(lastActivityMs || cycleAnchorMs)) / 60000));
     return {
       triggered: true,
+      settledDone: false,
       code: "PENDING_REPLY_STALL",
+      cycleAnchorMs,
       note: `已发送输入 ${mins} 分钟仍无模型响应（可能已撤回或首轮卡顿，请核对）`
     };
   }
-  return { triggered: false };
+  return { triggered: false, settledDone: false };
 }
 
 /**
@@ -216,12 +247,13 @@ export function evaluateLongRunCheckIn({
   if (status !== "running" || longRunCheckSec <= 0) {
     return { triggered: false };
   }
-  const anchorMs = Math.max(Number(lastActivityMs || 0), Number(effectiveReadMs || 0));
-  if (anchorMs > 0 && nowMs - anchorMs >= longRunCheckSec * 1000) {
-    const mins = Math.floor((nowMs - Number(lastActivityMs || anchorMs)) / 60000);
+  const { due, cycleAnchorMs } = computeDueAnchor(lastActivityMs, effectiveReadMs, longRunCheckSec, nowMs);
+  if (due) {
+    const mins = Math.max(1, Math.floor((nowMs - Number(lastActivityMs || cycleAnchorMs)) / 60000));
     return {
       triggered: true,
-      note: `已运行超过 ${Math.max(1, mins)} 分钟无新回调，请确认是否正常`
+      cycleAnchorMs,
+      note: `已运行超过 ${mins} 分钟无新回调，请确认是否正常`
     };
   }
   return { triggered: false };

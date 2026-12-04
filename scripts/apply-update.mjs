@@ -3,12 +3,19 @@ import http from "node:http";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { applyWhitelistedUpdate, pruneOldBackups, restoreBackup } from "../src/core/updater.js";
+import {
+  acquireUpdateLock,
+  applyWhitelistedUpdate,
+  pruneOldBackups,
+  releaseUpdateLock,
+  restoreBackup
+} from "../src/core/updater.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 const STATE_DIR = path.join(ROOT_DIR, "state");
 const UPDATE_LOG = path.join(STATE_DIR, "update.log");
+const RESULT_PATH = path.join(STATE_DIR, "last-update-result.json");
 const BACKUP_ROOT = path.join(STATE_DIR, ".update-backup");
 
 function logLine(msg) {
@@ -52,28 +59,59 @@ function httpRequest(port, method, reqPath, timeoutMs = 1500) {
   });
 }
 
-async function shutdownExisting(port) {
-  if (!port) return;
-  await httpRequest(port, "POST", "/api/shutdown", 1500);
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function writeUpdateResult(obj) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(RESULT_PATH, JSON.stringify({ ...obj, at: new Date().toISOString() }, null, 2) + "\n", "utf8");
+  } catch {
+    // ignore result write error
+  }
+}
+
+async function shutdownExisting(port, prevPid) {
+  if (port) {
+    await httpRequest(port, "POST", "/api/shutdown", 1500);
+  }
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
-    const probe = await httpRequest(port, "GET", "/api/health", 700);
-    if (!probe.ok) {
+    const healthUp = port ? (await httpRequest(port, "GET", "/api/health", 700)).ok : false;
+    const pidUp = isPidAlive(prevPid);
+    if (!healthUp && !pidUp) {
       await sleep(350);
       return;
     }
     await sleep(250);
   }
+
+  // Only terminate the verified previous watcher PID if graceful shutdown stalled past 8s
+  if (isPidAlive(prevPid)) {
+    logLine(`Graceful shutdown timed out; terminating verified watcher PID=${prevPid}`);
+    try { process.kill(prevPid); } catch {}
+    const killDeadline = Date.now() + 3000;
+    while (Date.now() < killDeadline && isPidAlive(prevPid)) {
+      await sleep(200);
+    }
+  }
 }
 
-function runCommandSync(cmd, args, { asNode = false } = {}) {
+function runCommandSync(cmd, args, { asNode = false, timeoutMs = 30000 } = {}) {
   const cleanEnv = { ...process.env };
   if (asNode) {
     cleanEnv.ELECTRON_RUN_AS_NODE = "1";
   } else {
     delete cleanEnv.ELECTRON_RUN_AS_NODE;
   }
-  return spawnSync(cmd, args, { cwd: ROOT_DIR, encoding: "utf8", windowsHide: true, env: cleanEnv });
+  return spawnSync(cmd, args, { cwd: ROOT_DIR, encoding: "utf8", windowsHide: true, timeout: timeoutMs, env: cleanEnv });
 }
 
 async function main() {
@@ -81,6 +119,7 @@ async function main() {
   const sourceDir = args.source;
   const stagingDir = args.staging;
   const port = Number(args.port || 18775);
+  const prevPid = Number(args["prev-pid"] || 0);
   const prevVersion = args["prev-version"] || "unknown";
   const newVersion = args["new-version"] || "unknown";
   const depsChanged = Boolean(args.depsChanged);
@@ -89,48 +128,80 @@ async function main() {
     throw new Error(`Missing update source directory: ${sourceDir}`);
   }
 
-  logLine(`Starting update v${prevVersion} -> v${newVersion} (depsChanged=${depsChanged})`);
-  await shutdownExisting(port);
+  acquireUpdateLock(STATE_DIR, process.pid);
+  try {
+    logLine(`Starting update v${prevVersion} -> v${newVersion} (depsChanged=${depsChanged}, prevPid=${prevPid})`);
+    await shutdownExisting(port, prevPid);
 
-  const backupDir = path.join(BACKUP_ROOT, `v${prevVersion}-${Date.now()}`);
-  applyWhitelistedUpdate({ rootDir: ROOT_DIR, sourceDir, backupDir });
-  logLine(`Applied whitelisted files (backup at ${backupDir})`);
-
-  let rollbackReason = "";
-  if (depsChanged) {
-    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-    let depRes = runCommandSync(npmCmd, ["ci", "--omit=optional"]);
-    if (depRes.status !== 0) {
-      depRes = runCommandSync(npmCmd, ["install", "--omit=optional"]);
+    const backupDir = path.join(BACKUP_ROOT, `v${prevVersion}-${Date.now()}`);
+    try {
+      applyWhitelistedUpdate({ rootDir: ROOT_DIR, sourceDir, backupDir });
+    } catch (err) {
+      writeUpdateResult({
+        ok: false,
+        prevVersion,
+        newVersion,
+        error: err?.message || String(err),
+        rolledBack: Boolean(err?.rolledBack),
+        backupDir
+      });
+      throw err;
     }
-    if (depRes.status !== 0) {
-      rollbackReason = `Dependency sync failed: ${(depRes.stderr || depRes.stdout || "").slice(0, 300)}`;
+    logLine(`Applied whitelisted files (backup at ${backupDir})`);
+
+    let rollbackReason = "";
+    if (depsChanged) {
+      const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+      let depRes = runCommandSync(npmCmd, ["ci", "--omit=optional"], { timeoutMs: 120000 });
+      if (depRes.status !== 0) {
+        depRes = runCommandSync(npmCmd, ["install", "--omit=optional"], { timeoutMs: 120000 });
+      }
+      if (depRes.status !== 0) {
+        rollbackReason = `Dependency sync failed: ${(depRes.stderr || depRes.stdout || depRes.error?.message || "").slice(0, 300)}`;
+      }
     }
-  }
 
-  if (!rollbackReason) {
-    const hookRes = runCommandSync(process.execPath, [path.join(ROOT_DIR, "hooks", "register-hooks.mjs")], { asNode: true });
-    logLine(`Hook re-registration exit=${hookRes.status}`);
+    if (!rollbackReason) {
+      const hookRes = runCommandSync(process.execPath, [path.join(ROOT_DIR, "hooks", "register-hooks.mjs")], {
+        asNode: true,
+        timeoutMs: 15000
+      });
+      logLine(`Hook re-registration exit=${hookRes.status}`);
 
-    const startRes = runCommandSync(process.execPath, [path.join(ROOT_DIR, "scripts", "launcher.mjs"), "--start"], { asNode: true });
-    if (startRes.status !== 0) {
-      rollbackReason = `Updated instance failed health check (exit=${startRes.status}): ${(startRes.stderr || startRes.stdout || "").slice(0, 300)}`;
+      const startRes = runCommandSync(process.execPath, [path.join(ROOT_DIR, "scripts", "launcher.mjs"), "--start"], {
+        asNode: true,
+        timeoutMs: 30000
+      });
+      if (startRes.status !== 0) {
+        rollbackReason = `Updated instance failed health check (exit=${startRes.status}): ${(startRes.stderr || startRes.stdout || startRes.error?.message || "").slice(0, 300)}`;
+      }
     }
-  }
 
-  if (rollbackReason) {
-    logLine(`ERROR: ${rollbackReason}. Rolling back to v${prevVersion}...`);
-    restoreBackup({ rootDir: ROOT_DIR, backupDir });
-    runCommandSync(process.execPath, [path.join(ROOT_DIR, "hooks", "register-hooks.mjs")], { asNode: true });
-    runCommandSync(process.execPath, [path.join(ROOT_DIR, "scripts", "launcher.mjs"), "--start"], { asNode: true });
-    throw new Error(rollbackReason);
-  }
+    if (rollbackReason) {
+      logLine(`ERROR: ${rollbackReason}. Rolling back to v${prevVersion}...`);
+      restoreBackup({ rootDir: ROOT_DIR, backupDir });
+      writeUpdateResult({
+        ok: false,
+        prevVersion,
+        newVersion,
+        error: rollbackReason,
+        rolledBack: true,
+        backupDir
+      });
+      runCommandSync(process.execPath, [path.join(ROOT_DIR, "hooks", "register-hooks.mjs")], { asNode: true, timeoutMs: 15000 });
+      runCommandSync(process.execPath, [path.join(ROOT_DIR, "scripts", "launcher.mjs"), "--start"], { asNode: true, timeoutMs: 30000 });
+      throw new Error(rollbackReason);
+    }
 
-  if (stagingDir && fs.existsSync(stagingDir)) {
-    try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+    try { if (fs.existsSync(RESULT_PATH)) fs.unlinkSync(RESULT_PATH); } catch {}
+    if (stagingDir && fs.existsSync(stagingDir)) {
+      try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+    }
+    pruneOldBackups(BACKUP_ROOT, 3);
+    logLine(`Update v${prevVersion} -> v${newVersion} completed cleanly.`);
+  } finally {
+    releaseUpdateLock(STATE_DIR, process.pid);
   }
-  pruneOldBackups(BACKUP_ROOT, 3);
-  logLine(`Update v${prevVersion} -> v${newVersion} completed cleanly.`);
 }
 
 main().catch((err) => {

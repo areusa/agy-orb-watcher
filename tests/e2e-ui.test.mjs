@@ -265,7 +265,30 @@ async function main() {
     assert.deepEqual(fxErrors, [], `FX console/page errors: ${fxErrors.join("; ")}`);
     await fxPage.close();
 
-    console.log("PASS UI E2E:", JSON.stringify({ orbCheck, layoutCheck, paletteRemoved, fxVerified: true }));
+    // 4. Verify 5-step Updater modal UI (progress, cancel, error & local zip fallback)
+    const updPage = await browser.newPage({ viewport: { width: 420, height: 380 } });
+    const updErrors = [];
+    updPage.on("console", (msg) => {
+      if (msg.type() === "error") updErrors.push(msg.text());
+    });
+    updPage.on("pageerror", (err) => updErrors.push(err.message));
+
+    await updPage.goto(pathToFileURL(path.resolve("src/renderer/updater/updater.html")).href + "?preview=1");
+    await updPage.waitForSelector("#step-list .step-row");
+    const stepCount = await updPage.locator("#step-list .step-row").count();
+    assert.equal(stepCount, 5, "updater modal must show all 5 ordered steps");
+    assert.equal(await updPage.locator("#btn-cancel").isVisible(), true);
+    assert.equal(await updPage.locator(".progress-fill").isVisible(), true);
+
+    await updPage.click("#btn-cancel");
+    await updPage.waitForSelector("#btn-retry");
+    assert.equal(await updPage.locator("#upd-error").isVisible(), true);
+    assert.equal(await updPage.locator("#btn-local-zip").isVisible(), true);
+    await updPage.screenshot({ path: path.join(SHOT_DIR, "prod_updater_modal.png") });
+    assert.deepEqual(updErrors, [], `Updater console/page errors: ${updErrors.join("; ")}`);
+    await updPage.close();
+
+    console.log("PASS UI E2E:", JSON.stringify({ orbCheck, layoutCheck, paletteRemoved, fxVerified: true, updaterVerified: true }));
   } finally {
     await browser.close();
   }

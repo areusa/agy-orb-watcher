@@ -67,3 +67,18 @@ contextBridge.exposeInMainWorld("watcherApi", {
   resizePanel: (height) => ipcRenderer.send("watcher:resize-panel", height),
   resetOrbPosition: () => ipcRenderer.invoke("watcher:reset-orb")
 });
+
+contextBridge.exposeInMainWorld("updaterApi", {
+  getState: () => ipcRenderer.invoke("updater:get-state"),
+  onState: (cb) => {
+    const handler = (_event, state) => cb(state);
+    ipcRenderer.on("updater:state", handler);
+    return () => ipcRenderer.removeListener("updater:state", handler);
+  },
+  confirm: () => ipcRenderer.send("updater:confirm"),
+  cancel: () => ipcRenderer.send("updater:cancel"),
+  retry: () => ipcRenderer.send("updater:retry"),
+  installLocalZip: () => ipcRenderer.send("updater:install-local-zip"),
+  openExternal: (url) => ipcRenderer.send("updater:open-external", url),
+  close: () => ipcRenderer.send("updater:close")
+});

@@ -33,6 +33,11 @@ import {
   compareSemver,
   isAllowedUpdateUrl,
   checkForUpdates,
+  downloadArchiveSafe,
+  preflightUpdateCheck,
+  acquireUpdateLock,
+  releaseUpdateLock,
+  findLatestBackup,
   validateExtractedPackage,
   applyWhitelistedUpdate
 } from "../src/core/updater.js";
@@ -279,8 +284,13 @@ test("loop-detector: hard-evidence anomalies + 60-minute silent check-in boundar
       evaluateLongRunCheckIn({ status: "running", lastActivityMs: t0, effectiveReadMs: 0, nowMs: t0 + 3600_000, longRunCheckSec: 3600 }).triggered,
       true
     );
+    // Glancing before the 60-min deadline does NOT reset the countdown; reading AFTER deadline restores running
     assert.equal(
       evaluateLongRunCheckIn({ status: "running", lastActivityMs: t0, effectiveReadMs: t0 + 3500_000, nowMs: t0 + 3600_000, longRunCheckSec: 3600 }).triggered,
+      true
+    );
+    assert.equal(
+      evaluateLongRunCheckIn({ status: "running", lastActivityMs: t0, effectiveReadMs: t0 + 3601_000, nowMs: t0 + 3700_000, longRunCheckSec: 3600 }).triggered,
       false
     );
   } finally {
@@ -1198,14 +1208,199 @@ test("USER_CANCELED priority + evaluatePendingReplyCheck & WatcherService bare U
     assert.equal(sResp1?.status, "running", "session with PLANNER_RESPONSE uses 60m check-in, not 10m bare check-in");
     assert.equal(notifies.filter((n) => n.id === sidBare).length, 1, "initial bare USER_INPUT check-in notify fires once");
 
-    // Simulate markRead -> restores to running, then advance past threshold and ensure new cycle fires once
+    // Simulate markRead after firstDueMs -> settles bare USER_INPUT cleanly to done (not back to running)
     svc.markRead(sidBare);
-    assert.equal(svc.getSnapshot().sessions.find((s) => s.id === sidBare)?.status, "running");
+    assert.equal(svc.getSnapshot().sessions.find((s) => s.id === sidBare)?.status, "done", "acknowledged bare USER_INPUT settles cleanly to done");
 
-    fs.writeFileSync(cfg.readStatePath, JSON.stringify({ [sidBare]: Date.now() - 700_000 }), "utf8");
+    // Simulate a subsequent turn occurring AFTER that read (read happened at -1300s, second turn happened at -620s)
+    fs.writeFileSync(cfg.readStatePath, JSON.stringify({ [sidBare]: Date.now() - 1300_000 }), "utf8");
+    const nextIso = new Date(Date.now() - 620_000).toISOString();
+    const trBarePath = path.join(brainDir, sidBare, ".system_generated", "logs", "transcript.jsonl");
+    fs.appendFileSync(
+      trBarePath,
+      JSON.stringify({
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: nextIso,
+        content: "<USER_REQUEST>Second prompt</USER_REQUEST>"
+      }) + "\n",
+      "utf8"
+    );
+    fs.utimesSync(trBarePath, new Date(Date.now() - 620_000), new Date(Date.now() - 620_000));
+    const snapCycle2 = svc.refresh();
     svc.refresh();
-    svc.refresh();
-    assert.equal(notifies.filter((n) => n.id === sidBare).length, 2, "next cycle check-in notify fires once across repeated refreshes");
+    assert.equal(snapCycle2.sessions.find((s) => s.id === sidBare)?.status, "waiting");
+    assert.equal(notifies.filter((n) => n.id === sidBare).length, 2, "next turn check-in notify fires once across repeated refreshes");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("v1.0.3 FSM: transcript CANCELED step, PostInvocation/TERMINAL_STEP_TYPE, glancing-safe timer, & unflushed task log synthesis", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-v103-fsm-"));
+  const brainDir = path.join(tmpRoot, "brain");
+  const hookExe = path.resolve("hooks/hook-handler.mjs");
+  const runHook = (ev) => {
+    const res = spawnSync(process.execPath, [hookExe], {
+      input: JSON.stringify(ev),
+      env: { ...process.env, AGY_WATCHER_ROOT: tmpRoot },
+      encoding: "utf8"
+    });
+    assert.equal(res.status, 0);
+    return JSON.parse(res.stdout);
+  };
+
+  try {
+    const cfg = new ConfigStore(tmpRoot);
+    cfg.saveSettings({
+      brainDir,
+      annotationsDir: path.join(tmpRoot, "annotations"),
+      lookbackHours: 24,
+      taskHangThresholdSec: 180,
+      pendingReplyThresholdSec: 600
+    });
+    const hookStateStore = new HookStateStore(cfg.stateDir);
+    const svc = new WatcherService({ configStore: cfg, hookStateStore, transcriptScanner: new TranscriptScanner() });
+
+    // 1. Transcript status: "CANCELED" with stale PreInvocation hook (and NO Stop hook) -> immediately done
+    const sidCanceled = "11111111-1111-4111-8111-111111111111";
+    const tCanceled = Date.now() - 10_000;
+    runHook({ hookEventName: "PreInvocation", conversationId: sidCanceled, lastUserInput: "sleep 60", invocationNum: 0 });
+    // Backdate hook ts slightly so transcript step is concurrent/newer
+    const hkPath = path.join(hookStateStore.hooksDir, `${sidCanceled}.json`);
+    const hkObj = JSON.parse(fs.readFileSync(hkPath, "utf8"));
+    hkObj.updatedAtMs = tCanceled - 500;
+    fs.writeFileSync(hkPath, JSON.stringify(hkObj), "utf8");
+
+    const dirCanceled = path.join(brainDir, sidCanceled);
+    fs.mkdirSync(path.join(dirCanceled, ".system_generated", "logs"), { recursive: true });
+    const trCanceled = path.join(dirCanceled, ".system_generated", "logs", "transcript.jsonl");
+    fs.writeFileSync(
+      trCanceled,
+      [
+        JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: new Date(tCanceled - 1000).toISOString(), content: "sleep 60" }),
+        JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "CANCELED", created_at: new Date(tCanceled).toISOString(), thinking: "aborted before tool call" })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    fs.utimesSync(trCanceled, new Date(tCanceled), new Date(tCanceled));
+
+    // 2. Active command task whose task-5.log was NEVER flushed to disk yet + user glanced BEFORE 180s -> still triggers at 180s!
+    const sidBuffered = "22222222-2222-4222-8222-222222222222";
+    const dirBuf = path.join(brainDir, sidBuffered);
+    fs.mkdirSync(path.join(dirBuf, ".system_generated", "logs"), { recursive: true });
+    const taskStartMs = Date.now() - 210_000;
+    const glanceBeforeDueMs = taskStartMs + 120_000; // user glanced 2m after start (< 3m deadline)
+    cfg.markSessionRead(sidBuffered, glanceBeforeDueMs);
+
+    const trBuf = path.join(dirBuf, ".system_generated", "logs", "transcript.jsonl");
+    fs.writeFileSync(
+      trBuf,
+      [
+        JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: new Date(taskStartMs - 5000).toISOString(), content: "Run silent buffered command" }),
+        JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(taskStartMs - 1000).toISOString(), tool_calls: [{ name: "run_command", args: { CommandLine: "Start-Sleep -Seconds 240" } }] }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: new Date(taskStartMs).toISOString(),
+          content: `Tool is running as a background task with task id: ${sidBuffered}/task-5\nTask Description: Start-Sleep -Seconds 240\nTask logs are available at: file:///${dirBuf.replace(/\\/g, "/")}/.system_generated/tasks/task-5.log`
+        }),
+        JSON.stringify({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(taskStartMs).toISOString(), content: "Waiting for task-5..." })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    fs.utimesSync(trBuf, new Date(taskStartMs), new Date(taskStartMs));
+
+    const snap = svc.refresh();
+    const sCanceled = snap.sessions.find((s) => s.id === sidCanceled);
+    const sBuf = snap.sessions.find((s) => s.id === sidBuffered);
+    assert.equal(sCanceled?.status, "done", "CANCELED transcript step settles to done immediately without Stop hook");
+    assert.equal(sBuf?.status, "waiting", "unflushed task-5 triggers waiting at >=180s even if user glanced before deadline");
+    assert.match(sBuf?.note || "", /task-5.*无任何输出/);
+
+    // 3. PostInvocation & TERMINAL_STEP_TYPE Stop hook handling
+    const sidPost = "33333333-3333-4333-8333-333333333333";
+    runHook({ hookEventName: "PostInvocation", conversationId: sidPost });
+    let hkPost = JSON.parse(fs.readFileSync(path.join(hookStateStore.hooksDir, `${sidPost}.json`), "utf8"));
+    assert.equal(hkPost.status, "running");
+    assert.equal(hkPost.lastEvent, "PostInvocation");
+    runHook({ hookEventName: "Stop", conversationId: sidPost, terminationReason: "TERMINAL_STEP_TYPE", fullyIdle: false });
+    hkPost = JSON.parse(fs.readFileSync(path.join(hookStateStore.hooksDir, `${sidPost}.json`), "utf8"));
+    assert.equal(hkPost.status, "done");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("updater resilience: preflight, mutex lock + stale dead-PID recovery, download cancel, & findLatestBackup", async () => {
+  const http = await import("node:http");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-upd-resilience-"));
+
+  try {
+    // 1. Preflight check succeeds on writable root
+    const preOk = preflightUpdateCheck(tmpRoot);
+    assert.equal(preOk.ok, true);
+
+    // 2. Mutex lock + stale dead-PID lock cleanup + live-PID conflict rejection
+    const stateDir = path.join(tmpRoot, "state");
+    const lockPath = path.join(stateDir, ".update.lock");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAtMs: Date.now() }), "utf8");
+    acquireUpdateLock(stateDir, process.pid); // dead PID stale lock cleaned automatically
+    assert.equal(fs.existsSync(lockPath), true);
+    assert.throws(() => acquireUpdateLock(stateDir, process.pid + 12345), /已有更新进程正在运行/);
+    releaseUpdateLock(stateDir, process.pid);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 3. findLatestBackup picks newest valid backup dir
+    const bakRoot = path.join(stateDir, ".update-backup");
+    const bak1 = path.join(bakRoot, "v1.0.0-1000");
+    const bak2 = path.join(bakRoot, "v1.0.1-2000");
+    const bakInvalid = path.join(bakRoot, "empty-3000");
+    fs.mkdirSync(bak1, { recursive: true });
+    fs.mkdirSync(bak2, { recursive: true });
+    fs.mkdirSync(bakInvalid, { recursive: true });
+    fs.writeFileSync(path.join(bak1, "package.json"), "{}", "utf8");
+    fs.writeFileSync(path.join(bak2, "package.json"), "{}", "utf8");
+    fs.utimesSync(bak1, new Date(1000), new Date(1000));
+    fs.utimesSync(bak2, new Date(5000), new Date(5000));
+    assert.equal(findLatestBackup(bakRoot), bak2);
+
+    // 4. downloadArchiveSafe cancel cleans .tmp file and rejects with UPDATE_CANCELED
+    const slowServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": "10240" });
+      res.write(Buffer.alloc(128, 65));
+      // Hold socket open until aborted
+    });
+    await new Promise((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+    const port = slowServer.address().port;
+    const destZip = path.join(tmpRoot, "dl", "pkg.zip");
+    const ac = new AbortController();
+    const progressEvents = [];
+
+    try {
+      await assert.rejects(
+        downloadArchiveSafe(`http://127.0.0.1:${port}/pkg.zip`, destZip, {
+          allowLocalhost: true,
+          retries: 0,
+          signal: ac.signal,
+          onProgress: (p) => {
+            progressEvents.push(p);
+            ac.abort();
+          }
+        }),
+        (err) => err.code === "UPDATE_CANCELED"
+      );
+      assert.ok(progressEvents.length >= 1, "onProgress fired before abort");
+      assert.equal(fs.existsSync(destZip), false);
+      assert.equal(fs.existsSync(`${destZip}.tmp`), false, ".tmp cleaned on cancel");
+    } finally {
+      slowServer.close();
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
