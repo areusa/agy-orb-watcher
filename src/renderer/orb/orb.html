@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; media-src 'self' file: data: blob:;"
+    />
+    <title>Antigravity Watcher Orb</title>
+    <link rel="stylesheet" href="../shared/theme.css" />
+    <style>
+      .orb-anchor {
+        position: relative;
+        width: 80px;
+        height: 80px;
+      }
+
+      .orb-ring-svg {
+        position: absolute;
+        inset: 0;
+        width: 80px;
+        height: 80px;
+        pointer-events: none;
+        z-index: 1;
+        overflow: visible;
+      }
+
+      .ring-segment {
+        fill: none;
+        stroke-width: 4.6;
+        stroke-linecap: round;
+      }
+
+      .orb-btn {
+        position: absolute;
+        left: 13px;
+        top: 13px;
+        width: 54px;
+        height: 54px;
+        border-radius: 50%;
+        border: none;
+        background: transparent;
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: grab;
+        padding: 0;
+
+        overflow: hidden;
+
+        z-index: 2;
+      }
+
+      .orb-btn:active {
+        cursor: grabbing;
+      }
+
+      .orb-glow-svg {
+        position: absolute;
+        inset: 0;
+        width: 54px;
+        height: 54px;
+        display: block;
+        pointer-events: none;
+        z-index: 1;
+      }
+
+      .inner-glow-arc {
+        fill: none;
+        stroke-linecap: round;
+      }
+
+      .orb-icon-wrap {
+        position: relative;
+        z-index: 2;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 21px;
+        line-height: 1;
+        color: var(--text);
+        transition:
+          transform 160ms var(--ease-out),
+          color 180ms var(--ease-out);
+      }
+
+      .orb-anchor[data-state="idle"] .orb-icon-wrap {
+        font-size: 24px;
+        color: var(--text);
+      }
+
+      .orb-anchor[data-state="running"] .orb-icon-wrap {
+        color: var(--sem-running);
+      }
+
+      .orb-anchor[data-state="running"] .orb-icon-wrap svg {
+        animation: spin-slow 1.15s linear infinite;
+      }
+
+      .orb-anchor[data-state="waiting"] .orb-icon-wrap {
+        color: var(--sem-waiting);
+      }
+
+      .orb-anchor[data-state="alert"] .orb-icon-wrap {
+        color: var(--sem-alert);
+      }
+
+      .unread-badge {
+        position: absolute;
+        top: 3px;
+        right: 3px;
+        min-width: 20px;
+        height: 20px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: var(--sem-unread);
+        color: #ffffff;
+        border: 2px solid var(--page);
+        font-size: 11px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        pointer-events: none;
+        z-index: 4;
+        transform: scale(1);
+        opacity: 1;
+        transition:
+          transform 160ms var(--ease-out),
+          opacity 160ms var(--ease-out),
+          background-color 160ms var(--ease-out);
+      }
+
+      .unread-badge[data-count="0"] {
+        opacity: 0;
+        transform: scale(0.7);
+      }
+      #orb-motion {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        transform-origin: 40px 40px;
+      }
+      #orb-core {
+        overflow: visible;
+      }
+      #orb-click {
+        position: relative;
+        width: 54px;
+        height: 54px;
+        border-radius: 50%;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #orb-btn {
+        inset: 2px;
+        width: 76px;
+        height: 76px;
+        z-index: 3;
+        overflow: visible;
+        touch-action: none;
+      }
+      #orb-btn:focus-visible {
+        outline: none;
+      }
+      .orb-anchor:has(#orb-btn:focus-visible) #orb-core {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+      #orb-click::after {
+        content: "";
+        position: absolute;
+        inset: 1px;
+        z-index: 3;
+        pointer-events: none;
+        border-radius: 50%;
+        color: var(--sub);
+        box-shadow: inset 0 0 6px 1px currentColor;
+        opacity: 0;
+      }
+      .orb-anchor[data-pinned="true"] #orb-click::after {
+        color: var(--focus);
+
+      }
+      #badge-anchor {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        z-index: 4;
+      }
+      .ring-flash {
+        fill: none;
+        stroke-width: 5;
+        stroke-linecap: round;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="orb-anchor" id="orb" data-state="idle" data-pinned="false">
+      <div id="orb-motion">
+        <svg class="orb-ring-svg" id="orb-ring-svg" viewBox="0 0 80 80" aria-hidden="true">
+          <defs>
+            <filter id="ring-highlight" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="0.8" />
+            </filter>
+          </defs>
+          <g id="ring-segments"></g>
+        </svg>
+
+        <div class="orb-btn" id="orb-core">
+          <div id="orb-click">
+            <svg class="orb-glow-svg" id="orb-glow-svg" viewBox="0 0 54 54" aria-hidden="true">
+              <defs>
+                <clipPath id="orb-interior-clip">
+                  <circle cx="27" cy="27" r="25.5" />
+                </clipPath>
+                <filter
+                  id="orb-inner-glow"
+                  filterUnits="userSpaceOnUse"
+                  x="-16"
+                  y="-16"
+                  width="86"
+                  height="86"
+                >
+                  <feGaussianBlur stdDeviation="4.0" />
+                </filter>
+                <radialGradient id="orb-core-vignette" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#141414" stop-opacity="1" />
+                  <stop offset="50%" stop-color="#141414" stop-opacity="0.94" />
+                  <stop offset="76%" stop-color="#141414" stop-opacity="0.46" />
+                  <stop offset="100%" stop-color="#141414" stop-opacity="0" />
+                </radialGradient>
+              </defs>
+              <g clip-path="url(#orb-interior-clip)">
+                <rect x="0" y="0" width="54" height="54" fill="#141414" />
+                <g id="inner-glow-layers"></g>
+                <circle cx="27" cy="27" r="25.5" fill="url(#orb-core-vignette)" />
+              </g>
+              <circle cx="27" cy="27" r="26.25" fill="none" stroke="var(--line)" stroke-width="1.5" />
+            </svg>
+            <span class="orb-icon-wrap" id="orb-icon-wrap">
+              <svg class="mc-icon"><use href="#mc-antigravity-logo"></use></svg>
+            </span>
+          </div>
+        </div>
+      </div>
+      <button class="orb-btn" id="orb-btn" type="button" aria-label="Antigravity 会话监视球"></button>
+
+      <div id="badge-anchor"><span class="unread-badge" id="unread-badge" data-count="0">0</span></div>
+    </div>
+
+    <script defer src="../shared/icons.js"></script>
+    <script defer src="../shared/preview-fixtures.js"></script>
+    <script defer src="../shared/sfx-engine.js"></script>
+    <script defer src="./orb.js"></script>
+  </body>
+</html>

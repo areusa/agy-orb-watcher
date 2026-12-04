@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;"
+    />
+    <title>Antigravity Orb Beam FX</title>
+    <link rel="stylesheet" href="../shared/theme.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        pointer-events: none;
+      }
+
+      .fx-svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        overflow: visible;
+      }
+
+      #fx-beams {
+        isolation: isolate;
+      }
+
+      .fx-beam,
+      .fx-beam-core {
+        mix-blend-mode: plus-lighter;
+      }
+    </style>
+  </head>
+  <body>
+    <svg class="fx-svg" id="fx-svg" aria-hidden="true">
+      <defs>
+        <mask id="fx-outside-orb-mask" maskUnits="userSpaceOnUse">
+          <rect id="fx-mask-bg" x="0" y="0" width="440" height="440" fill="#ffffff" />
+          <circle id="fx-mask-hole" cx="220" cy="220" r="32.5" fill="#000000" />
+        </mask>
+        <filter id="fx-beam-soft" x="-50%" y="-50%" width="200%" height="200%">
+          <feGaussianBlur stdDeviation="2.6" />
+        </filter>
+        <filter id="fx-beam-core" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="1.0" />
+        </filter>
+      </defs>
+      <g id="fx-beams" mask="url(#fx-outside-orb-mask)"></g>
+    </svg>
+
+    <script defer src="./fx.js"></script>
+  </body>
+</html>

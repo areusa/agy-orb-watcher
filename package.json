@@ -1,0 +1,29 @@
+{
+  "name": "agy-orb-watcher",
+  "version": "1.0.0",
+  "description": "Lightweight zero-token Electron floating orb watcher for Antigravity sessions",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/areusa/agy-orb-watcher.git"
+  },
+  "homepage": "https://github.com/areusa/agy-orb-watcher",
+  "agyUpdater": {
+    "repo": "areusa/agy-orb-watcher",
+    "branch": "main"
+  },
+  "type": "module",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test:unit": "node tests/unit-core.test.mjs",
+    "test:ui": "node tests/e2e-ui.test.mjs",
+    "test:motion": "node tests/motion-regression.test.mjs",
+    "test:sanitize": "node scripts/audit-sanitize.mjs",
+    "hooks:install": "node hooks/register-hooks.mjs",
+    "hooks:uninstall": "node hooks/register-hooks.mjs --uninstall"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1"
+  }
+}

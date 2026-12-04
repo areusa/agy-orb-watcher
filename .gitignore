@@ -1,0 +1,11 @@
+node_modules/
+state/
+tests/screenshots/
+sounds/*.wav
+sounds/*.mp3
+sounds/*.ogg
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

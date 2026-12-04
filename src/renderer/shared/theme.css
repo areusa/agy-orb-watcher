@@ -1,0 +1,77 @@
+/* Antigravity Orb Watcher Theme Tokens */
+:root {
+  --font-sans: "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --font-mono: Consolas, "Cascadia Code", monospace;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --page: #141414;
+  --panel: #1c1c1c;
+  --input: #191919;
+  --hover: #252525;
+  --line: #2b2b2b;
+  --line-hover: #616161;
+  --text: #ededed;
+  --task-note-text: #b8b8b8;
+  --sub: #919191;
+  --muted: #5b5b5b;
+  --accent: #2f2874;
+  --focus: #7368d4;
+  --shadow: 0 18px 42px rgba(0, 0, 0, 0.52);
+
+  --alert-bg: #26201f;
+  --alert-border: #684740;
+  --status-error-text: #e5b0a4;
+
+  /* Default palette (overwritten dynamically from palette.json) */
+  --sem-running: #7368d4;
+  --sem-running-ring: #9c8fff;
+  --sem-waiting: #fec17c;
+  --sem-alert: #de5952;
+  --sem-done: #6d6d74;
+  --sem-unread: #7368d4;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  color-scheme: dark;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.mc-icon {
+  width: 1em;
+  height: 1em;
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+@keyframes spin-slow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

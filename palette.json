@@ -1,0 +1,8 @@
+{
+  "running": "#7368d4",
+  "runningRing": "#9c8fff",
+  "waiting": "#ffbc70",
+  "alert": "#de5952",
+  "done": "#6d6d74",
+  "unread": "#7368d4"
+}
