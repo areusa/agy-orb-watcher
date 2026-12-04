@@ -129,28 +129,20 @@ async function main() {
   }
 
   acquireUpdateLock(STATE_DIR, process.pid);
+  const backupDir = path.join(BACKUP_ROOT, `v${prevVersion}-${Date.now()}`);
   try {
     logLine(`Starting update v${prevVersion} -> v${newVersion} (depsChanged=${depsChanged}, prevPid=${prevPid})`);
     await shutdownExisting(port, prevPid);
 
-    const backupDir = path.join(BACKUP_ROOT, `v${prevVersion}-${Date.now()}`);
+    let rollbackReason = "";
     try {
       applyWhitelistedUpdate({ rootDir: ROOT_DIR, sourceDir, backupDir });
+      logLine(`Applied whitelisted files (backup at ${backupDir})`);
     } catch (err) {
-      writeUpdateResult({
-        ok: false,
-        prevVersion,
-        newVersion,
-        error: err?.message || String(err),
-        rolledBack: Boolean(err?.rolledBack),
-        backupDir
-      });
-      throw err;
+      rollbackReason = err?.message || String(err);
     }
-    logLine(`Applied whitelisted files (backup at ${backupDir})`);
 
-    let rollbackReason = "";
-    if (depsChanged) {
+    if (!rollbackReason && depsChanged) {
       const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
       let depRes = runCommandSync(npmCmd, ["ci", "--omit=optional"], { timeoutMs: 120000 });
       if (depRes.status !== 0) {
@@ -178,14 +170,20 @@ async function main() {
     }
 
     if (rollbackReason) {
-      logLine(`ERROR: ${rollbackReason}. Rolling back to v${prevVersion}...`);
-      restoreBackup({ rootDir: ROOT_DIR, backupDir });
+      logLine(`ERROR: ${rollbackReason}. Rolling back to v${prevVersion} and restarting...`);
+      let rolledBack = true;
+      try {
+        restoreBackup({ rootDir: ROOT_DIR, backupDir });
+      } catch (rbErr) {
+        rolledBack = false;
+        logLine(`WARN: Rollback encountered error: ${rbErr?.message || rbErr}`);
+      }
       writeUpdateResult({
         ok: false,
         prevVersion,
         newVersion,
         error: rollbackReason,
-        rolledBack: true,
+        rolledBack,
         backupDir
       });
       runCommandSync(process.execPath, [path.join(ROOT_DIR, "hooks", "register-hooks.mjs")], { asNode: true, timeoutMs: 15000 });
@@ -194,12 +192,12 @@ async function main() {
     }
 
     try { if (fs.existsSync(RESULT_PATH)) fs.unlinkSync(RESULT_PATH); } catch {}
-    if (stagingDir && fs.existsSync(stagingDir)) {
-      try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
-    }
     pruneOldBackups(BACKUP_ROOT, 3);
     logLine(`Update v${prevVersion} -> v${newVersion} completed cleanly.`);
   } finally {
+    if (stagingDir && fs.existsSync(stagingDir)) {
+      try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+    }
     releaseUpdateLock(STATE_DIR, process.pid);
   }
 }

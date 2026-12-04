@@ -16,7 +16,7 @@
 4. **Live 5-Step UI, Cancelability & Resilience**:
    - Tray updates open a compact 5-step progress window (`检查远端版本` -> `权限与环境预检` -> `下载更新包` -> `解压与安全校验` -> `备份并切换重启`) where steps 1–4 can be canceled cleanly at any moment (removing `.tmp` and `.update-staging/`).
    - Network checks enforce a `12s` timeout; archive downloads enforce a `20s` socket-idle timeout, `90s` total timeout, and up to 2 automatic retries, plus a **local `.zip` offline install** button for weak/restricted networks.
-   - `preflightUpdateCheck` verifies write access before stopping the running app, `state/.update.lock` prevents concurrent updates (with stale dead-PID recovery), and transient Windows `EBUSY`/`EPERM` file swap errors retry automatically.
+   - `preflightUpdateCheck` verifies write access before stopping the running app, `state/.update.lock` prevents concurrent updates (with stale dead-PID recovery), transient Windows `EBUSY`/`EPERM` file swap errors retry automatically, and locked directory renames seamlessly fall back to in-place recursive file sync without aborting updates or rollbacks.
 5. **Pre-Swap Validation**:
    Extracted archives are verified before touching the live workspace:
    - `package.json` matches `name: "agy-orb-watcher"` and valid SemVer `version`

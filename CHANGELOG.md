@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.5] - 2026-12-05
+
+### Fixed
+- **Windows Directory-Handle `EPERM` Fallback & Guaranteed Restart**: Added automatic in-place directory sync fallback (`syncDirectoryInPlace`) to both `applyWhitelistedUpdate` and `restoreBackup` when Windows raises `EPERM` / `EBUSY` / `EACCES` on folder renames (e.g., open Explorer/indexer handles inside `tests/`). Also ensured `apply-update.mjs` unconditionally rolls back, cleans `.update-staging`, re-registers hooks, and restarts the watcher on any failure path so the orb never vanishes silently.
+
 ## [1.0.4] - 2026-12-05
 
 ### Added

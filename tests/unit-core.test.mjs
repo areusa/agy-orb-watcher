@@ -39,7 +39,8 @@ import {
   releaseUpdateLock,
   findLatestBackup,
   validateExtractedPackage,
-  applyWhitelistedUpdate
+  applyWhitelistedUpdate,
+  restoreBackup
 } from "../src/core/updater.js";
 import { WatcherService } from "../src/core/watcher-service.js";
 
@@ -1401,6 +1402,42 @@ test("updater resilience: preflight, mutex lock + stale dead-PID recovery, downl
     } finally {
       slowServer.close();
     }
+
+    // 5. EPERM directory-rename fallback in applyWhitelistedUpdate and restoreBackup
+    const liveDir = path.join(tmpRoot, "eperm-live");
+    const nextDir = path.join(tmpRoot, "eperm-next");
+    const bakDir = path.join(tmpRoot, "eperm-bak");
+    fs.mkdirSync(path.join(liveDir, "tests", "screenshots"), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, "state"), { recursive: true });
+    fs.writeFileSync(path.join(liveDir, "package.json"), JSON.stringify({ name: "agy-orb-watcher", version: "1.0.3" }), "utf8");
+    fs.writeFileSync(path.join(liveDir, "palette.json"), '{"waiting":"#ffbc70"}', "utf8");
+    fs.writeFileSync(path.join(liveDir, "state", "read-state.json"), '{"keep":true}', "utf8");
+    fs.writeFileSync(path.join(liveDir, "tests", "old.test.mjs"), "// old", "utf8");
+    fs.writeFileSync(path.join(liveDir, "tests", "screenshots", "stale.png"), "oldpng", "utf8");
+
+    fs.mkdirSync(path.join(nextDir, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(nextDir, "package.json"), JSON.stringify({ name: "agy-orb-watcher", version: "1.0.5" }), "utf8");
+    fs.writeFileSync(path.join(nextDir, "tests", "old.test.mjs"), "// new v1.0.5", "utf8");
+    fs.writeFileSync(path.join(nextDir, "tests", "extra.test.mjs"), "// extra", "utf8");
+
+    applyWhitelistedUpdate({
+      rootDir: liveDir,
+      sourceDir: nextDir,
+      backupDir: bakDir,
+      _simulateDirRenameEperm: "tests"
+    });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(liveDir, "package.json"), "utf8")).version, "1.0.5");
+    assert.equal(fs.readFileSync(path.join(liveDir, "tests", "old.test.mjs"), "utf8"), "// new v1.0.5");
+    assert.equal(fs.readFileSync(path.join(liveDir, "tests", "extra.test.mjs"), "utf8"), "// extra");
+    assert.equal(fs.existsSync(path.join(liveDir, "tests", "screenshots", "stale.png")), false, "stale files pruned on sync");
+    assert.equal(fs.readFileSync(path.join(liveDir, "palette.json"), "utf8"), '{"waiting":"#ffbc70"}');
+    assert.equal(fs.readFileSync(path.join(liveDir, "state", "read-state.json"), "utf8"), '{"keep":true}');
+
+    restoreBackup({ rootDir: liveDir, backupDir: bakDir, _simulateDirRenameEperm: "tests" });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(liveDir, "package.json"), "utf8")).version, "1.0.3");
+    assert.equal(fs.readFileSync(path.join(liveDir, "tests", "old.test.mjs"), "utf8"), "// old");
+    assert.equal(fs.readFileSync(path.join(liveDir, "tests", "screenshots", "stale.png"), "utf8"), "oldpng");
+    assert.equal(fs.existsSync(path.join(liveDir, "tests", "extra.test.mjs")), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

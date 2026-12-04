@@ -576,30 +576,148 @@ function copyEntry(src, dst) {
   retrySync(() => fs.cpSync(src, dst, { recursive: st.isDirectory(), force: true }));
 }
 
-export function restoreBackup({ rootDir, backupDir }) {
+function syncDirectoryInPlace(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true });
+  const srcNames = new Set(srcEntries.map((e) => e.name));
+
+  // Best-effort remove stale entries not present in srcDir (never abort on Windows handle lock)
+  for (const dstEnt of fs.readdirSync(dstDir, { withFileTypes: true })) {
+    if (!srcNames.has(dstEnt.name)) {
+      try {
+        retrySync(() => fs.rmSync(path.join(dstDir, dstEnt.name), { recursive: true, force: true }));
+      } catch {
+        // ignore locked non-whitelisted/extra cache handle
+      }
+    }
+  }
+
+  for (const srcEnt of srcEntries) {
+    const srcFull = path.join(srcDir, srcEnt.name);
+    const dstFull = path.join(dstDir, srcEnt.name);
+    const st = fs.lstatSync(srcFull);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to copy symlink: ${srcFull}`);
+    }
+    if (st.isDirectory()) {
+      syncDirectoryInPlace(srcFull, dstFull);
+    } else {
+      retrySync(() => fs.copyFileSync(srcFull, dstFull));
+    }
+  }
+}
+
+function replaceEntrySafe({
+  srcItem,
+  targetItem,
+  rootDir,
+  rel,
+  tmpPrefix,
+  oldPrefix,
+  pendingTemps = [],
+  oldStashes = [],
+  simulateDirRenameEperm = null
+}) {
+  const st = fs.lstatSync(srcItem);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to copy symlink: ${srcItem}`);
+  }
+
+  if (!st.isDirectory()) {
+    const tmpItem = path.join(rootDir, `${tmpPrefix}-${rel}-${process.pid}`);
+    const oldItem = path.join(rootDir, `${oldPrefix}-${rel}-${process.pid}`);
+    copyEntry(srcItem, tmpItem);
+    pendingTemps.push(tmpItem);
+    if (fs.existsSync(targetItem)) {
+      retrySync(() => fs.renameSync(targetItem, oldItem));
+      oldStashes.push({ oldItem, targetItem });
+    }
+    retrySync(() => fs.renameSync(tmpItem, targetItem));
+    return;
+  }
+
+  const tmpItem = path.join(rootDir, `${tmpPrefix}-${rel}-${process.pid}`);
+  const oldItem = path.join(rootDir, `${oldPrefix}-${rel}-${process.pid}`);
+  copyEntry(srcItem, tmpItem);
+  pendingTemps.push(tmpItem);
+
+  let renamed = false;
+  try {
+    if (simulateDirRenameEperm && rel === simulateDirRenameEperm) {
+      const simErr = new Error(`Simulated EPERM renaming ${targetItem}`);
+      simErr.code = "EPERM";
+      throw simErr;
+    }
+    if (fs.existsSync(targetItem)) {
+      retrySync(() => fs.renameSync(targetItem, oldItem));
+      oldStashes.push({ oldItem, targetItem });
+    }
+    retrySync(() => fs.renameSync(tmpItem, targetItem));
+    renamed = true;
+  } catch (err) {
+    // If another process holds targetItem open (e.g. Explorer/indexer EPERM), roll back temp stash and sync in place
+    if (oldStashes.length && oldStashes[oldStashes.length - 1]?.oldItem === oldItem && !fs.existsSync(targetItem)) {
+      try { retrySync(() => fs.renameSync(oldItem, targetItem)); } catch {}
+      oldStashes.pop();
+    }
+    try { retrySync(() => fs.rmSync(tmpItem, { recursive: true, force: true })); } catch {}
+    if (!RETRYABLE_FS_ERRORS.has(err?.code)) {
+      throw err;
+    }
+    syncDirectoryInPlace(srcItem, targetItem);
+  }
+
+  if (renamed) {
+    const idx = pendingTemps.indexOf(tmpItem);
+    if (idx >= 0) pendingTemps.splice(idx, 1);
+  }
+}
+
+export function restoreBackup({ rootDir, backupDir, _simulateDirRenameEperm = null }) {
   if (!fs.existsSync(backupDir)) return [];
   const restored = [];
   for (const rel of UPDATE_WHITELIST) {
     const bakItem = path.join(backupDir, rel);
     const targetItem = path.join(rootDir, rel);
-    const tmpOld = path.join(rootDir, `.rollback-old-${path.basename(rel)}-${process.pid}`);
     if (fs.existsSync(bakItem)) {
-      if (fs.existsSync(targetItem)) {
-        retrySync(() => fs.renameSync(targetItem, tmpOld));
+      const tempList = [];
+      const oldList = [];
+      replaceEntrySafe({
+        srcItem: bakItem,
+        targetItem,
+        rootDir,
+        rel,
+        tmpPrefix: ".rollback-tmp",
+        oldPrefix: ".rollback-old",
+        pendingTemps: tempList,
+        oldStashes: oldList,
+        simulateDirRenameEperm: _simulateDirRenameEperm
+      });
+      for (const t of tempList) {
+        try { retrySync(() => fs.rmSync(t, { recursive: true, force: true })); } catch {}
       }
-      copyEntry(bakItem, targetItem);
-      if (fs.existsSync(tmpOld)) {
-        retrySync(() => fs.rmSync(tmpOld, { recursive: true, force: true }));
+      for (const { oldItem } of oldList) {
+        try { retrySync(() => fs.rmSync(oldItem, { recursive: true, force: true })); } catch {}
       }
       restored.push(rel);
     } else if (fs.existsSync(targetItem)) {
-      retrySync(() => fs.rmSync(targetItem, { recursive: true, force: true }));
+      try {
+        retrySync(() => fs.rmSync(targetItem, { recursive: true, force: true }));
+      } catch {
+        // ignore locked stale entry on rollback
+      }
     }
   }
   return restored;
 }
 
-export function applyWhitelistedUpdate({ rootDir, sourceDir, backupDir, _injectFailureAfter = null }) {
+export function applyWhitelistedUpdate({
+  rootDir,
+  sourceDir,
+  backupDir,
+  _injectFailureAfter = null,
+  _simulateDirRenameEperm = null
+}) {
   fs.mkdirSync(backupDir, { recursive: true });
 
   // 1. Back up current whitelisted paths strictly before any mutation
@@ -618,17 +736,17 @@ export function applyWhitelistedUpdate({ rootDir, sourceDir, backupDir, _injectF
       if (!fs.existsSync(nextItem)) continue;
 
       const targetItem = path.join(rootDir, rel);
-      const tmpItem = path.join(rootDir, `.update-tmp-${rel}-${process.pid}`);
-      const oldItem = path.join(rootDir, `.update-old-${rel}-${process.pid}`);
-
-      copyEntry(nextItem, tmpItem);
-      pendingTemps.push(tmpItem);
-
-      if (fs.existsSync(targetItem)) {
-        retrySync(() => fs.renameSync(targetItem, oldItem));
-        oldStashes.push({ oldItem, targetItem });
-      }
-      retrySync(() => fs.renameSync(tmpItem, targetItem));
+      replaceEntrySafe({
+        srcItem: nextItem,
+        targetItem,
+        rootDir,
+        rel,
+        tmpPrefix: ".update-tmp",
+        oldPrefix: ".update-old",
+        pendingTemps,
+        oldStashes,
+        simulateDirRenameEperm: _simulateDirRenameEperm
+      });
 
       if (_injectFailureAfter && rel === _injectFailureAfter) {
         throw new Error(`Injected failure after ${rel}`);
@@ -645,7 +763,7 @@ export function applyWhitelistedUpdate({ rootDir, sourceDir, backupDir, _injectF
     for (const { oldItem } of oldStashes) {
       try { retrySync(() => fs.rmSync(oldItem, { recursive: true, force: true })); } catch {}
     }
-    restoreBackup({ rootDir, backupDir });
+    restoreBackup({ rootDir, backupDir, _simulateDirRenameEperm });
     const wrapped = new Error(`Update failed and rolled back: ${err?.message || err}`);
     wrapped.rolledBack = true;
     throw wrapped;
