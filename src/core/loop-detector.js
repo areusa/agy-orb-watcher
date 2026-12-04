@@ -176,6 +176,33 @@ export function evaluateTaskSilentHang({
 }
 
 /**
+ * Evaluate silent-hang threshold when a bare user input has received no model response yet.
+ * Turns a running session into `waiting` after `pendingReplyThresholdSec` (e.g. reverted or stalled first turn).
+ */
+export function evaluatePendingReplyCheck({
+  status,
+  awaitingFirstReply,
+  lastActivityMs,
+  effectiveReadMs,
+  nowMs = Date.now(),
+  pendingReplyThresholdSec = 600
+}) {
+  if (status !== "running" || !awaitingFirstReply || pendingReplyThresholdSec <= 0) {
+    return { triggered: false };
+  }
+  const anchorMs = Math.max(Number(lastActivityMs || 0), Number(effectiveReadMs || 0));
+  if (anchorMs > 0 && nowMs - anchorMs >= pendingReplyThresholdSec * 1000) {
+    const mins = Math.max(1, Math.floor((nowMs - Number(lastActivityMs || anchorMs)) / 60000));
+    return {
+      triggered: true,
+      code: "PENDING_REPLY_STALL",
+      note: `已发送输入 ${mins} 分钟仍无模型响应（可能已撤回或首轮卡顿，请核对）`
+    };
+  }
+  return { triggered: false };
+}
+
+/**
  * Evaluate the 60-minute (configurable) silent long-run check-in threshold.
  * Turns a silent running session into `waiting` until the user views/marks it read.
  */

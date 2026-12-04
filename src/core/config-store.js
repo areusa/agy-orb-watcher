@@ -18,6 +18,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   annotationsDir: path.join(GEMINI_ROOT, "annotations"),
   stallThresholdSec: 3600,
   taskHangThresholdSec: 180,
+  pendingReplyThresholdSec: 600,
   lookbackHours: 2,
   maxSessions: 12,
   pollIntervalMs: 2500,

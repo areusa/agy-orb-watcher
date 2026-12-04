@@ -320,6 +320,7 @@ export class TranscriptScanner {
     const lastTools = parseStepToolCalls(lastStep);
     const askCall = lastTools.find((tc) => tc.name === "ask_question");
     const lastStepHasAskQuestion = Boolean(askCall);
+    const awaitingFirstReply = lastStep.type === "USER_INPUT" && lastStep.source === "USER_EXPLICIT";
 
     const activeTaskIds = [...activeTaskMap.keys()];
     const activeTaskMeta = [...activeTaskMap.values()];
@@ -385,6 +386,7 @@ export class TranscriptScanner {
       idleSec,
       inferredStatus,
       lastStepHasAskQuestion,
+      awaitingFirstReply,
       waitingNote,
       terminalError,
       usedUeTool,

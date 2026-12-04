@@ -2,7 +2,12 @@ import { EventEmitter } from "events";
 import fs from "fs";
 import { execFile } from "child_process";
 import { STATUS_META, computeOrbSummary, computeRingGeometry } from "./session-schema.js";
-import { detectSessionAnomalies, evaluateLongRunCheckIn, evaluateTaskSilentHang } from "./loop-detector.js";
+import {
+  detectSessionAnomalies,
+  evaluateLongRunCheckIn,
+  evaluateTaskSilentHang,
+  evaluatePendingReplyCheck
+} from "./loop-detector.js";
 import { AnnotationStore } from "./annotation-store.js";
 
 /**
@@ -152,10 +157,16 @@ export class WatcherService extends EventEmitter {
       const hookState = hookMap.get(rec.id) || null;
       const hookTs = Number(hookState?.updatedAtMs || 0);
       const transcriptFresh = rec.lastActivityMs > hookTs + 1500;
+      const userCanceledCurrentTurn =
+        hookState?.terminationReason === "USER_CANCELED" &&
+        hookTs > 0 &&
+        rec.runStartedAtMs <= hookTs + 1000;
 
       // Combine hook live state + transcript ground truth
       let status = rec.inferredStatus;
-      if (hookState && !transcriptFresh) {
+      if (userCanceledCurrentTurn) {
+        status = rec.idleSec > 1800 ? "idle" : "done";
+      } else if (hookState && !transcriptFresh) {
         if (hookState.status === "waiting") {
           status = "waiting";
         } else if (hookState.status === "alert") {
@@ -185,14 +196,16 @@ export class WatcherService extends EventEmitter {
       const usedUeTool = Boolean(rec.usedUeTool || hookState?.usedUeTool);
       const effectiveHook = !transcriptFresh ? hookState : { ...hookState, terminationReason: "" };
 
-      const anomaly = detectSessionAnomalies({
-        status,
-        hookState: effectiveHook,
-        activeTaskLogs: rec.activeTaskLogs,
-        usedUeTool,
-        ueRunning: this.ueRunning,
-        terminalError: rec.terminalError
-      });
+      const anomaly = userCanceledCurrentTurn
+        ? null
+        : detectSessionAnomalies({
+            status,
+            hookState: effectiveHook,
+            activeTaskLogs: rec.activeTaskLogs,
+            usedUeTool,
+            ueRunning: this.ueRunning,
+            terminalError: rec.terminalError
+          });
 
       if (anomaly) {
         status = "alert";
@@ -218,6 +231,22 @@ export class WatcherService extends EventEmitter {
         status = "waiting";
       }
 
+      const awaitingFirstReply = Boolean(
+        rec.awaitingFirstReply &&
+        (!hookState || transcriptFresh || hookState.lastEvent === "PreInvocation" || hookState.lastEvent === "SessionStart")
+      );
+      const pendingReplyCheck = evaluatePendingReplyCheck({
+        status,
+        awaitingFirstReply,
+        lastActivityMs,
+        effectiveReadMs,
+        nowMs,
+        pendingReplyThresholdSec: settings.pendingReplyThresholdSec ?? 600
+      });
+      if (pendingReplyCheck.triggered) {
+        status = "waiting";
+      }
+
       const longRunCheck = evaluateLongRunCheckIn({
         status,
         lastActivityMs,
@@ -233,6 +262,7 @@ export class WatcherService extends EventEmitter {
       // 2.5s grace avoids false unread badges when a turn finishes while the user is actively viewing it
       const unread =
         taskHangCheck.triggered ||
+        pendingReplyCheck.triggered ||
         longRunCheck.triggered ||
         (isUnreadEligible && lastActivityMs > effectiveReadMs + 2500);
 
@@ -241,6 +271,8 @@ export class WatcherService extends EventEmitter {
         note = anomaly.note;
       } else if (taskHangCheck.triggered) {
         note = taskHangCheck.note;
+      } else if (pendingReplyCheck.triggered) {
+        note = pendingReplyCheck.note;
       } else if (longRunCheck.triggered) {
         note = longRunCheck.note;
       } else if (status === "waiting") {
@@ -255,6 +287,8 @@ export class WatcherService extends EventEmitter {
           rec.id,
           `waiting:${runStartedAtMs}:TASK_SILENT_HANG:${taskHangCheck.taskId}:${effectiveReadMs}`
         );
+      } else if (pendingReplyCheck.triggered) {
+        notifySigById.set(rec.id, `waiting:${runStartedAtMs}:PENDING_REPLY_STALL:${effectiveReadMs}`);
       } else if (longRunCheck.triggered) {
         notifySigById.set(rec.id, `waiting:${runStartedAtMs}:LONG_RUN:${effectiveReadMs}`);
       }

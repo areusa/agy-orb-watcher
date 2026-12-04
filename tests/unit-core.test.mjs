@@ -20,7 +20,8 @@ import {
   inspectTaskLog,
   detectSessionAnomalies,
   evaluateLongRunCheckIn,
-  evaluateTaskSilentHang
+  evaluateTaskSilentHang,
+  evaluatePendingReplyCheck
 } from "../src/core/loop-detector.js";
 import { spawnSync } from "node:child_process";
 import { ConfigStore, DEFAULT_PALETTE } from "../src/core/config-store.js";
@@ -1003,6 +1004,208 @@ test("WatcherService + TranscriptScanner: detects silent-hung background command
     svc.refresh();
     svc.refresh();
     assert.equal(notifies.filter((n) => n.id === sidHung).length, 1, "check-in notify fires once even across repeated refreshes");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("USER_CANCELED priority + evaluatePendingReplyCheck & WatcherService bare USER_INPUT regression", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cancel-pending-"));
+  const brainDir = path.join(tmpRoot, "brain");
+  const hookExe = path.resolve("hooks/hook-handler.mjs");
+  const runHook = (ev) => {
+    const res = spawnSync(process.execPath, [hookExe], {
+      input: JSON.stringify(ev),
+      env: { ...process.env, AGY_WATCHER_ROOT: tmpRoot },
+      encoding: "utf8"
+    });
+    assert.equal(res.status, 0);
+    return JSON.parse(res.stdout);
+  };
+
+  try {
+    const now = Date.now();
+
+    // 1. Unit checks for evaluatePendingReplyCheck
+    const pendOk = evaluatePendingReplyCheck({
+      status: "running",
+      awaitingFirstReply: true,
+      lastActivityMs: now - 650_000,
+      effectiveReadMs: 0,
+      nowMs: now,
+      pendingReplyThresholdSec: 600
+    });
+    assert.equal(pendOk.triggered, true);
+    assert.equal(pendOk.code, "PENDING_REPLY_STALL");
+    assert.match(pendOk.note, /已发送输入 10 分钟仍无模型响应/);
+
+    // Not triggered after read, nor when planner already responded
+    assert.equal(
+      evaluatePendingReplyCheck({
+        status: "running",
+        awaitingFirstReply: true,
+        lastActivityMs: now - 650_000,
+        effectiveReadMs: now - 30_000,
+        nowMs: now,
+        pendingReplyThresholdSec: 600
+      }).triggered,
+      false
+    );
+    assert.equal(
+      evaluatePendingReplyCheck({
+        status: "running",
+        awaitingFirstReply: false,
+        lastActivityMs: now - 650_000,
+        effectiveReadMs: 0,
+        nowMs: now,
+        pendingReplyThresholdSec: 600
+      }).triggered,
+      false
+    );
+
+    // 2. Hook handler Stop(USER_CANCELED, fullyIdle: false) must settle immediately to done & clear prior errors/pendingFeedback
+    const sidCanceled = "11111111-1111-4111-8111-111111111111";
+    const cfg = new ConfigStore(tmpRoot);
+    cfg.saveSettings({
+      brainDir,
+      annotationsDir: path.join(tmpRoot, "annotations"),
+      lookbackHours: 24,
+      pendingReplyThresholdSec: 600
+    });
+    const hookStateStore = new HookStateStore(cfg.stateDir);
+    const scanner = new TranscriptScanner();
+    const svc = new WatcherService({ configStore: cfg, hookStateStore, transcriptScanner: scanner });
+
+    // Trigger PreInvocation -> PostToolUse error -> PreToolUse RequestFeedback -> Stop(USER_CANCELED)
+    runHook({ hookEventName: "PreInvocation", conversationId: sidCanceled, lastUserInput: "Do work", invocationNum: 0 });
+    runHook({ hookEventName: "PostToolUse", conversationId: sidCanceled, toolCall: { name: "run_command", args: { CommandLine: "x" } }, error: "boom" });
+    runHook({ hookEventName: "PostToolUse", conversationId: sidCanceled, toolCall: { name: "write_file", args: { ArtifactMetadata: { RequestFeedback: true } } } });
+    assert.deepEqual(
+      runHook({ hookEventName: "Stop", conversationId: sidCanceled, terminationReason: "USER_CANCELED", fullyIdle: false }),
+      { decision: "allow" }
+    );
+    const canceledHookFile = path.join(hookStateStore.hooksDir, `${sidCanceled}.json`);
+    const canceledHook = JSON.parse(fs.readFileSync(canceledHookFile, "utf8"));
+    assert.equal(canceledHook.status, "done");
+    assert.equal(canceledHook.consecutiveErrors, 0);
+    assert.equal(canceledHook.repeatedToolCount, 0);
+    assert.equal(canceledHook.pendingFeedback, false);
+
+    // Dangling USER_INPUT flushed even 3s after Stop hook must stay done (never revert to running)
+    const dirCanceled = path.join(brainDir, sidCanceled);
+    fs.mkdirSync(path.join(dirCanceled, ".system_generated", "logs"), { recursive: true });
+    const trCanceled = path.join(dirCanceled, ".system_generated", "logs", "transcript.jsonl");
+    const t0 = canceledHook.updatedAtMs - 5000;
+    const tFlushAfterHook = canceledHook.updatedAtMs + 3000;
+    fs.writeFileSync(
+      trCanceled,
+      JSON.stringify({
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(t0).toISOString(),
+        content: "<USER_REQUEST>Canceled turn</USER_REQUEST>"
+      }) + "\n",
+      "utf8"
+    );
+    fs.utimesSync(trCanceled, new Date(tFlushAfterHook), new Date(tFlushAfterHook));
+
+    const snapCanceled = svc.refresh();
+    assert.equal(snapCanceled.sessions[0].status, "done", "USER_CANCELED overrides trailing USER_INPUT even with delayed transcript flush");
+
+    // Once a brand-new turn starts after the Stop timestamp, it must resume running
+    const tNewTurn = canceledHook.updatedAtMs + 10_000;
+    fs.appendFileSync(
+      trCanceled,
+      JSON.stringify({
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(tNewTurn).toISOString(),
+        content: "<USER_REQUEST>Fresh turn</USER_REQUEST>"
+      }) + "\n",
+      "utf8"
+    );
+    fs.utimesSync(trCanceled, new Date(tNewTurn), new Date(tNewTurn));
+    const snapResumed = svc.refresh();
+    assert.equal(snapResumed.sessions[0].status, "running");
+
+    // 3. Bare USER_INPUT stalled >= 600s -> waiting check-in (fires once), markRead restores running, PLANNER_RESPONSE does NOT trigger
+    const sidBare = "22222222-2222-4222-8222-222222222222";
+    const sidResponded = "33333333-3333-4333-8333-333333333333";
+    const staleDate = new Date(Date.now() - 650_000);
+
+    {
+      const d = path.join(brainDir, sidBare);
+      fs.mkdirSync(path.join(d, ".system_generated", "logs"), { recursive: true });
+      const tr = path.join(d, ".system_generated", "logs", "transcript.jsonl");
+      fs.writeFileSync(
+        tr,
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: staleDate.toISOString(),
+          content: "<USER_REQUEST>Reverted message</USER_REQUEST>"
+        }) + "\n",
+        "utf8"
+      );
+      fs.utimesSync(tr, staleDate, staleDate);
+    }
+
+    {
+      const d = path.join(brainDir, sidResponded);
+      fs.mkdirSync(path.join(d, ".system_generated", "logs"), { recursive: true });
+      const tr = path.join(d, ".system_generated", "logs", "transcript.jsonl");
+      fs.writeFileSync(
+        tr,
+        [
+          JSON.stringify({
+            step_index: 1,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: staleDate.toISOString(),
+            content: "<USER_REQUEST>Long deep response turn</USER_REQUEST>"
+          }),
+          JSON.stringify({
+            step_index: 2,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: staleDate.toISOString(),
+            tool_calls: [{ name: "read_file", args: { Path: "a.txt" } }]
+          })
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      fs.utimesSync(tr, staleDate, staleDate);
+    }
+
+    const notifies = [];
+    svc.on("notify", (evt) => notifies.push(evt.session));
+
+    const snapBare1 = svc.refresh();
+    svc.refresh(); // repeated refresh at same effectiveReadMs must not duplicate notify
+    const sBare1 = snapBare1.sessions.find((s) => s.id === sidBare);
+    const sResp1 = snapBare1.sessions.find((s) => s.id === sidResponded);
+    assert.equal(sBare1?.status, "waiting");
+    assert.equal(sBare1?.unread, true);
+    assert.match(sBare1?.note || "", /10 分钟仍无模型响应/);
+    assert.equal(sResp1?.status, "running", "session with PLANNER_RESPONSE uses 60m check-in, not 10m bare check-in");
+    assert.equal(notifies.filter((n) => n.id === sidBare).length, 1, "initial bare USER_INPUT check-in notify fires once");
+
+    // Simulate markRead -> restores to running, then advance past threshold and ensure new cycle fires once
+    svc.markRead(sidBare);
+    assert.equal(svc.getSnapshot().sessions.find((s) => s.id === sidBare)?.status, "running");
+
+    fs.writeFileSync(cfg.readStatePath, JSON.stringify({ [sidBare]: Date.now() - 700_000 }), "utf8");
+    svc.refresh();
+    svc.refresh();
+    assert.equal(notifies.filter((n) => n.id === sidBare).length, 2, "next cycle check-in notify fires once across repeated refreshes");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -210,6 +210,13 @@ async function main() {
 
     if (TERMINAL_ERROR_REASONS.has(reason)) {
       next.status = "alert";
+    } else if (reason === "USER_CANCELED") {
+      next.status = "done";
+      next.waitingNote = "";
+      next.pendingFeedback = false;
+      next.consecutiveErrors = 0;
+      next.repeatedToolCount = 0;
+      next.lastToolSignature = "";
     } else if (payload.fullyIdle === false) {
       // Background tasks remain active while the planner awaits notifications
       next.status = "running";

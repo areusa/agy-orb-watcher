@@ -13,9 +13,10 @@ It combines Antigravity Lifecycle Hooks with incremental local transcript & anno
   * Segment-proportion ring arcs (`alert` red, `waiting` amber, `running` violet, `done` slate) with curved concentric radial light-beam bursts (`1300ms` independent fade, short `38px` for running vs. long `168px` for terminal states, parallel rectangle geometry capped at tangent width when arc `> 180°`).
   * Real-time unread badge synchronized with both local clicks and Antigravity's native view timestamps (`annotations/*.pbtxt`).
 * **Offline Status & Hard-Evidence Anomaly Detection**:
-  * **Waiting states**: Instant detection of blocking `ask_question` prompts (`PreToolUse`), plain-text follow-up questions preserved across `Stop`, and `RequestFeedback: true` plan/artifact approvals.
+  * **Waiting states**: Instant detection of blocking `ask_question` prompts (`PreToolUse`), plain-text follow-up questions preserved across `Stop`, and `RequestFeedback: true` plan/artifact approvals; `Stop(terminationReason: "USER_CANCELED")` immediately settles canceled turns to `done`.
   * **Hard-evidence alerts**: Tool error loops (`>= 3` consecutive errors), repeated identical tool calls (`>= 4` same-arg loops), active background `task-*.log` spam loops, `Stop(terminationReason: "ERROR" / "MAX_*")`, terminal `ERROR_MESSAGE`, and `UnrealEditor` disconnection (only when a session actually invoked UE tools).
   * **3-minute background-script silent-hang detection**: Detects active non-daemon background command tasks (`task-*.log`) whose logs stop producing output for `>= 180s` (`taskHangThresholdSec`, configurable) and flags them as `waiting` with the tail line; restores cleanly on read and skips `IsDaemon` / `Timer` / `Cron` tasks.
+  * **10-minute bare-input pending-reply check-in**: Flags a trailing `USER_INPUT` that receives no model response or tool calls within `600s` (`pendingReplyThresholdSec`, configurable) as `waiting` (catches reverted or stalled first turns early).
   * **60-minute silent long-run check-in**: Flags long silent runs (`>= 3600s` without callbacks or user views) as `waiting`, then immediately restores to `running` once marked read or viewed in Antigravity.
 * **Three-Tier Terminal Sound Feedback (`done` / `waiting` / `alert`)**:
   * Built-in Web Audio synthesis (`done` shimmer chord, `waiting` gentle chime, `alert` crisp lowpass double-pulse) with zero external audio dependencies.
@@ -50,7 +51,7 @@ It combines Antigravity Lifecycle Hooks with incremental local transcript & anno
 * **Custom Sounds (`sounds/`)**: Place `done.wav`, `waiting.wav`, or `alert.wav` (also supports `.mp3` / `.ogg`) in `sounds/` to override built-in synthesized sounds.
 * **Settings (`state/settings.json`, gitignored)**:
   * Auto-resolves `brainDir` and `annotationsDir` under `~/.gemini/antigravity` via `os.homedir()` by default.
-  * `stallThresholdSec` (default `3600`), `taskHangThresholdSec` (default `180`, `0` disables), `lookbackHours` (default `2`), `soundMuted`, `soundVolume` (`0.75`), `updateRepo` (`areusa/agy-orb-watcher`), and optional read-only `githubToken` for private GitHub repos.
+  * `stallThresholdSec` (default `3600`), `taskHangThresholdSec` (default `180`, `0` disables), `pendingReplyThresholdSec` (default `600`, `0` disables), `lookbackHours` (default `2`), `soundMuted`, `soundVolume` (`0.75`), `updateRepo` (`areusa/agy-orb-watcher`), and optional read-only `githubToken` for private GitHub repos.
 
 ---
 

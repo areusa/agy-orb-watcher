@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.2] - 2026-12-05
+
+### Added
+- **Bare `USER_INPUT` pending-reply check-in (`PENDING_REPLY_STALL`)**: When the transcript ends on a bare user message with zero model responses or tool calls for `>= 600s` (`pendingReplyThresholdSec`, default `600` in `state/settings.json`), promotes the session to `waiting` so reverted/stalled turns surface for confirmation within 10 minutes instead of remaining silently `running` for 60 minutes. Restores cleanly to `running` on read.
+
+### Fixed
+- **Immediate `USER_CANCELED` stop handling**: Raised `Stop(terminationReason: "USER_CANCELED")` priority in both [hook-handler.mjs](hooks/hook-handler.mjs) and [watcher-service.js](src/core/watcher-service.js) so manually canceled turns immediately settle to `done` (clearing pending errors/feedback) instead of being overridden by `fullyIdle === false` or a trailing `USER_INPUT`.
+
 ## [1.0.1] - 2026-12-05
 
 ### Added
