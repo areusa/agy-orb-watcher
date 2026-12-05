@@ -3,7 +3,12 @@ import path from "path";
 import { fileURLToPath } from "url";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const UE_TOOL_ARG_RE = /unreal|uasset|blueprint|niagara|material|wbp_|\/game\//i;
+const UE_MCP_SERVER_RE = /(?:^|[^a-z0-9])(?:unreal|ue\d*|unreal[-_]?mcp|ue[-_]?mcp)(?:$|[^a-z0-9])|unreal/i;
+const UE_MCP_TOOL_RE =
+  /(?:unreal|uasset|blueprint|niagara|compile_?material|export_?material|material_?node|material_?graph|material_?instance|editor_?python|editor_?validator|ue_)/i;
+const UE_ASSET_PATH_RE = /(?:^|["'\s\[])\/Game\/[A-Za-z0-9_.-]+/;
+const UE_CMD_RUNTIME_RE =
+  /\b(?:UnrealEditor(?:-Cmd)?(?:\.exe)?|unreal\.Editor[A-Za-z0-9_]*|unreal\.Material[A-Za-z0-9_]*|EditorAssetLibrary|MaterialEditingLibrary|unreal_editor_mcp|ue_mcp)\b/i;
 const TERMINAL_ERROR_REASONS = new Set([
   "ERROR",
   "MAX_INVOCATIONS",
@@ -58,12 +63,23 @@ function extractAskQuestionNote(toolCall) {
 function isUeToolCall(toolCall) {
   if (!toolCall) return false;
   const name = String(toolCall.name || "");
-  if (name !== "call_mcp_tool" && name !== "run_command") return false;
-  try {
-    return UE_TOOL_ARG_RE.test(JSON.stringify(toolCall.args || {}));
-  } catch {
-    return false;
+  const args = toolCall.args || {};
+  if (name === "call_mcp_tool") {
+    const server = String(args.ServerName || args.serverName || args.server || "");
+    const toolName = String(args.ToolName || args.toolName || args.tool || "");
+    if (UE_MCP_SERVER_RE.test(server) || UE_MCP_TOOL_RE.test(toolName)) return true;
+    try {
+      const serialized = JSON.stringify(args.Arguments ?? args);
+      return UE_ASSET_PATH_RE.test(serialized);
+    } catch {
+      return false;
+    }
   }
+  if (name === "run_command") {
+    const cmd = String(args.CommandLine || args.command || args.cmd || "");
+    return UE_CMD_RUNTIME_RE.test(cmd);
+  }
+  return false;
 }
 
 async function readStdin() {

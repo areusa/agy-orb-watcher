@@ -4,8 +4,36 @@ import { inspectTaskLog } from "./loop-detector.js";
 
 const HEAD_BYTES = 4096;
 const TAIL_WINDOWS = [196608, 524288, 1048576, 2097152];
-const UE_TOOL_ARG_RE = /unreal|uasset|blueprint|niagara|material|wbp_|\/game\//i;
+const UE_MCP_SERVER_RE = /(?:^|[^a-z0-9])(?:unreal|ue\d*|unreal[-_]?mcp|ue[-_]?mcp)(?:$|[^a-z0-9])|unreal/i;
+const UE_MCP_TOOL_RE =
+  /(?:unreal|uasset|blueprint|niagara|compile_?material|export_?material|material_?node|material_?graph|material_?instance|editor_?python|editor_?validator|ue_)/i;
+const UE_ASSET_PATH_RE = /(?:^|["'\s\[])\/Game\/[A-Za-z0-9_.-]+/;
+const UE_CMD_RUNTIME_RE =
+  /\b(?:UnrealEditor(?:-Cmd)?(?:\.exe)?|unreal\.Editor[A-Za-z0-9_]*|unreal\.Material[A-Za-z0-9_]*|EditorAssetLibrary|MaterialEditingLibrary|unreal_editor_mcp|ue_mcp)\b/i;
 const CANCELED_STATUSES = new Set(["CANCELED", "CANCELLED", "ABORTED"]);
+
+/** Detect whether a tool call actually interacts with Unreal Editor rather than matching generic folder words. */
+export function isUeToolCall(toolCall) {
+  if (!toolCall) return false;
+  const name = String(toolCall.name || "");
+  const args = toolCall.args || {};
+  if (name === "call_mcp_tool") {
+    const server = String(args.ServerName || args.serverName || args.server || "");
+    const toolName = String(args.ToolName || args.toolName || args.tool || "");
+    if (UE_MCP_SERVER_RE.test(server) || UE_MCP_TOOL_RE.test(toolName)) return true;
+    try {
+      const serialized = JSON.stringify(args.Arguments ?? args);
+      return UE_ASSET_PATH_RE.test(serialized);
+    } catch {
+      return false;
+    }
+  }
+  if (name === "run_command") {
+    const cmd = String(args.CommandLine || args.command || args.cmd || "");
+    return UE_CMD_RUNTIME_RE.test(cmd);
+  }
+  return false;
+}
 
 function readSliceUtf8(filePath, start, length) {
   const fd = fs.openSync(filePath, "r");
@@ -358,12 +386,8 @@ export class TranscriptScanner {
           requestFeedbackPending = false;
         }
 
-        if (tc.name === "call_mcp_tool" || tc.name === "run_command") {
-          try {
-            if (UE_TOOL_ARG_RE.test(JSON.stringify(tc.args || {}))) usedUeTool = true;
-          } catch {
-            // ignore
-          }
+        if (isUeToolCall(tc)) {
+          usedUeTool = true;
         }
       }
     }

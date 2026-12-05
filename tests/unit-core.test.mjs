@@ -26,7 +26,7 @@ import {
 import { spawnSync } from "node:child_process";
 import { ConfigStore, DEFAULT_PALETTE } from "../src/core/config-store.js";
 import { HookStateStore } from "../src/core/hook-state-store.js";
-import { TranscriptScanner, isWaitingUserText } from "../src/core/transcript-scanner.js";
+import { TranscriptScanner, isWaitingUserText, isUeToolCall } from "../src/core/transcript-scanner.js";
 import { AnnotationStore, parsePbtxt } from "../src/core/annotation-store.js";
 import { pickStatusSoundEvent } from "../src/core/sound-policy.js";
 import {
@@ -1612,6 +1612,116 @@ test("Transient GENERIC tool errors stay running while ERROR_MESSAGE and PLANNER
     assert.equal(rec3.length, 1);
     assert.equal(rec3[0].inferredStatus, "alert");
     assert.match(rec3[0].terminalError, /upstream 503/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Scoped UE tool detection avoids art-folder Material false positives in scanner and hook-handler", () => {
+  // Non-UE commands and MCP calls mentioning Material/blueprint/niagara/wbp_ must return false
+  assert.equal(
+    isUeToolCall({
+      name: "run_command",
+      args: { CommandLine: "Get-ChildItem 'D:\\Art\\Material\\Characters' -Recurse" }
+    }),
+    false
+  );
+  assert.equal(
+    isUeToolCall({
+      name: "run_command",
+      args: { CommandLine: "ls D:/assets/blueprint_refs/niagara_notes/wbp_draft.png" }
+    }),
+    false
+  );
+  assert.equal(
+    isUeToolCall({
+      name: "call_mcp_tool",
+      args: { ServerName: "photoshop", ToolName: "photoshop_open_image", Arguments: { path: "D:/Art/Material/hero.png" } }
+    }),
+    false
+  );
+  assert.equal(
+    isUeToolCall({
+      name: "read_file",
+      args: { Path: "D:\\Art\\Material\\demo.png" }
+    }),
+    false
+  );
+
+  // Genuine UE MCP calls and runtime commands must return true
+  assert.equal(
+    isUeToolCall({
+      name: "call_mcp_tool",
+      args: { ServerName: "unreal-mcp", ToolName: "get_assets", Arguments: {} }
+    }),
+    true
+  );
+  assert.equal(
+    isUeToolCall({
+      name: "call_mcp_tool",
+      args: { ServerName: "custom_bridge", ToolName: "compile_material", Arguments: {} }
+    }),
+    true
+  );
+  assert.equal(
+    isUeToolCall({
+      name: "call_mcp_tool",
+      args: { ServerName: "custom_bridge", ToolName: "inspect_node", Arguments: { asset: "/Game/UI/M_Demo" } }
+    }),
+    true
+  );
+  assert.equal(
+    isUeToolCall({
+      name: "run_command",
+      args: { CommandLine: "UnrealEditor-Cmd.exe D:/Proj/Demo.uproject -run=pythonscript" }
+    }),
+    true
+  );
+  assert.equal(
+    isUeToolCall({
+      name: "run_command",
+      args: { CommandLine: "python -c \"import unreal; unreal.EditorAssetLibrary.list_assets('/Game/')\"" }
+    }),
+    true
+  );
+
+  // Subprocess hook-handler roundtrip with Material directory vs unreal-mcp
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ue-scope-"));
+  try {
+    const sid = "33333333-3333-4333-8333-333333333333";
+    const env = { ...process.env, AGY_WATCHER_ROOT: tmpRoot };
+    const runHook = (payload) => {
+      const res = spawnSync(process.execPath, ["hooks/hook-handler.mjs"], {
+        input: JSON.stringify(payload),
+        encoding: "utf8",
+        env
+      });
+      assert.equal(res.status, 0, res.stderr);
+    };
+
+    runHook({ hookEventName: "PreInvocation", conversationId: sid, invocationNum: 0, lastUserInput: "scan art dir" });
+    runHook({
+      hookEventName: "PreToolUse",
+      conversationId: sid,
+      toolCall: { name: "run_command", args: { CommandLine: "Get-ChildItem 'D:\\Works\\Project\\Material\\Characters'" } }
+    });
+    runHook({
+      hookEventName: "PostToolUse",
+      conversationId: sid,
+      toolCall: { name: "run_command", args: { CommandLine: "Get-ChildItem 'D:\\Works\\Project\\Material\\Characters'" } }
+    });
+
+    const hookPath = path.join(tmpRoot, "state", "hooks", `${sid}.json`);
+    const st1 = JSON.parse(fs.readFileSync(hookPath, "utf8"));
+    assert.equal(st1.usedUeTool, false, "Material folder command must not set usedUeTool");
+
+    runHook({
+      hookEventName: "PreToolUse",
+      conversationId: sid,
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "unreal-mcp", ToolName: "get_layers", Arguments: {} } }
+    });
+    const st2 = JSON.parse(fs.readFileSync(hookPath, "utf8"));
+    assert.equal(st2.usedUeTool, true, "unreal-mcp call_mcp_tool must set usedUeTool");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

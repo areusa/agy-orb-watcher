@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.8] - 2026-12-06
+
+### Fixed
+- **Scoped UE Tool Detection (`isUeToolCall`)**: Replaced the broad substring check across all `run_command` and MCP arguments in [transcript-scanner.js](src/core/transcript-scanner.js) and [hook-handler.mjs](hooks/hook-handler.mjs) with structured checks. `run_command` now matches explicit UE runtime tokens (such as `UnrealEditor`, `unreal.Editor*`, `EditorAssetLibrary`, `MaterialEditingLibrary`, `ue_mcp`) rather than directory/file words like `Material`, `blueprint`, or `niagara`; `call_mcp_tool` inspects server/tool names and `/Game/...` asset paths.
+
 ## [1.0.7] - 2026-12-05
 
 ### Fixed
