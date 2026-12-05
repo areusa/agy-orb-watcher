@@ -92,6 +92,41 @@ function extractAskQuestionText(tc) {
   return "ask_question：等待人工选择确认";
 }
 
+const ZH_WAIT_PROMPT_RE =
+  /(?<!无需再|不需要|无需|不必|不用|不再|不是|没有|已经|已将|已完成|不|无|未|已|别|勿)(?:等待你|等你|请确认|请回复|请告知|请选择|请告诉我|请补充|请提供|确认后再(?:继续|执行|处理|推进|修改|提交|发送|写入|操作)?|待你确认|等你确认|需要你(?:确认|选择|提供|回复|操作|决定|补充|授权))/;
+
+const EN_WAIT_PROMPT_RE =
+  /(?<!don't\s|do not\s|no need to\s|already\s)\b(?:please confirm|let me know|waiting for (?:your|you to)|reply with|which (?:option|approach|one) (?:do you|would you)|should i (?:proceed|continue|go ahead))\b/i;
+
+const TRAILING_INTERACTIVE_CUE_RE =
+  /(?:是否|要不要|还是|倾向|选哪|哪种|哪个|哪一个|可以吗|行吗|好吗|需要我|需要你|继续吗|要我|你希望|你想|你觉得|确认一下|怎么处理|如何处理|下一步|\b(?:should i|would you|do you want|which one|proceed|continue|confirm)\b)/i;
+
+/** Detect plain-text prompts at the tail of a reply that ask the user to confirm or choose before continuing. */
+export function isWaitingUserText(rawText = "") {
+  const cleaned = String(rawText || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]*`/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\r\n/g, "\n")
+    .trim();
+  if (!cleaned) return false;
+
+  const tail = cleaned.slice(-280);
+  const tailLines = tail.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  const lastBlock = tailLines.slice(-4).join("\n");
+  if (!lastBlock) return false;
+
+  if (ZH_WAIT_PROMPT_RE.test(lastBlock) || EN_WAIT_PROMPT_RE.test(lastBlock)) {
+    return true;
+  }
+
+  if (/[？?]["'”’）)\s]*$/.test(lastBlock) && TRAILING_INTERACTIVE_CUE_RE.test(lastBlock)) {
+    return true;
+  }
+
+  return false;
+}
+
 function parseTailWindow(transcriptPath, statSize, windowBytes) {
   const tailOffset = Math.max(0, statSize - windowBytes);
   const tailChunk = readSliceUtf8(transcriptPath, tailOffset, statSize - tailOffset);
@@ -367,7 +402,7 @@ export class TranscriptScanner {
       terminalError = String(lastStep.error || "执行发生错误").replace(/\s+/g, " ").trim().slice(0, 220);
     } else if (lastStep.type === "PLANNER_RESPONSE" && lastStep.status === "DONE" && lastTools.length === 0) {
       const preview = String(lastStep.content || "");
-      const textQuestion = /等待你|请确认|请回复|确认后|请选择|是否需要|需要你/.test(preview);
+      const textQuestion = isWaitingUserText(preview);
       if (requestFeedbackPending || textQuestion) {
         inferredStatus = "waiting";
         waitingNote = requestFeedbackPending && !textQuestion ? "等待确认执行计划 / 产物反馈" : "等待人工确认后继续执行";

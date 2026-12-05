@@ -26,7 +26,7 @@ import {
 import { spawnSync } from "node:child_process";
 import { ConfigStore, DEFAULT_PALETTE } from "../src/core/config-store.js";
 import { HookStateStore } from "../src/core/hook-state-store.js";
-import { TranscriptScanner } from "../src/core/transcript-scanner.js";
+import { TranscriptScanner, isWaitingUserText } from "../src/core/transcript-scanner.js";
 import { AnnotationStore, parsePbtxt } from "../src/core/annotation-store.js";
 import { pickStatusSoundEvent } from "../src/core/sound-policy.js";
 import {
@@ -1438,6 +1438,78 @@ test("updater resilience: preflight, mutex lock + stale dead-PID recovery, downl
     assert.equal(fs.readFileSync(path.join(liveDir, "tests", "old.test.mjs"), "utf8"), "// old");
     assert.equal(fs.readFileSync(path.join(liveDir, "tests", "screenshots", "stale.png"), "utf8"), "oldpng");
     assert.equal(fs.existsSync(path.join(liveDir, "tests", "extra.test.mjs")), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Tightened plain-text waiting heuristic avoids past-tense/code false hits while keeping real prompts", () => {
+  const longDoneReply = `${"引用说明：请确认参数无误。\n".repeat(16)}${"补充细节：全部检查通过。\n".repeat(12)}以上步骤均已完成并验证通过。`;
+  const nonWaitingSamples = [
+    "已将确认后的规则条目追加到 AGENTS.md，本轮无需其他修改。",
+    "已根据确认后的方案完成修复，不需要你手动重启。",
+    "无需你确认，后台已自动完成同步。",
+    "已在 `transcript-scanner.js` 中收紧了 `请确认` 与 `确认后` 的匹配边界。",
+    "为什么之前会误报？因为旧正则命中了正文中的确认后。现已修复。",
+    "等待用户确认参数",
+    longDoneReply
+  ];
+  for (const text of nonWaitingSamples) {
+    assert.equal(isWaitingUserText(text), false, `Expected non-waiting for: ${text}`);
+  }
+
+  const waitingSamples = [
+    "请确认是否按这个方案继续修改？",
+    "要我顺手把这段也提交并推送吗？",
+    "当前有两个选择，你倾向 A 还是 B？",
+    "请回复你希望保留哪个版本。",
+    "确认后再继续执行发布流程。",
+    "需要你确认目标目录后我再写入。",
+    "Should I proceed with pushing v1.0.6?"
+  ];
+  for (const text of waitingSamples) {
+    assert.equal(isWaitingUserText(text), true, `Expected waiting for: ${text}`);
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-wait-text-"));
+  try {
+    const fakeBrain = path.join(tmpRoot, "brain");
+    const sid = "33333333-3333-4333-8333-333333333333";
+    const logDir = path.join(fakeBrain, sid, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const tPath = path.join(logDir, "transcript.jsonl");
+    const nowIso = new Date().toISOString();
+
+    const lines = [
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", created_at: nowIso, content: "confirm and apply rule" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        content: "已将确认后的规则条目追加到 AGENTS.md"
+      })
+    ];
+    fs.writeFileSync(tPath, lines.join("\n") + "\n", "utf8");
+
+    const scanner = new TranscriptScanner();
+    const s1 = scanner.scan(fakeBrain);
+    assert.equal(s1.length, 1);
+    assert.equal(s1[0].inferredStatus, "done");
+
+    const nextLines = [
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", created_at: nowIso, content: "next step" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date(Date.now() + 1000).toISOString(),
+        content: "请确认下一步是否继续？"
+      })
+    ];
+    fs.appendFileSync(tPath, nextLines.join("\n") + "\n", "utf8");
+
+    const s2 = scanner.scan(fakeBrain);
+    assert.equal(s2.length, 1);
+    assert.equal(s2[0].inferredStatus, "waiting");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

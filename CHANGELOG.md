@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.6] - 2026-12-05
+
+### Fixed
+- **Tightened Plain-Text Waiting Detection (`isWaitingUserText`)**: Replaced the broad substring check in [transcript-scanner.js](src/core/transcript-scanner.js) with a tail-only (`-280` chars / last 4 lines), code-stripped heuristic that filters negated or past-tense phrasing (such as completed summaries mentioning `"确认后"`) while still promoting genuine trailing confirmation prompts and interactive questions to `waiting`.
+
 ## [1.0.5] - 2026-12-05
 
 ### Fixed
