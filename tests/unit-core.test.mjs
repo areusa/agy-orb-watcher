@@ -1514,3 +1514,105 @@ test("Tightened plain-text waiting heuristic avoids past-tense/code false hits w
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Transient GENERIC tool errors stay running while ERROR_MESSAGE and PLANNER_RESPONSE ERROR trigger alert", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-generic-err-"));
+  try {
+    const fakeBrain = path.join(tmpRoot, "brain");
+    const sid = "33333333-3333-4333-8333-333333333333";
+    const logDir = path.join(fakeBrain, sid, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const tPath = path.join(logDir, "transcript.jsonl");
+
+    const t0 = new Date(Date.now() - 4000).toISOString();
+    const t1 = new Date(Date.now() - 2000).toISOString();
+    fs.writeFileSync(
+      tPath,
+      [
+        JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", created_at: t0, content: "check provider" }),
+        JSON.stringify({
+          type: "GENERIC",
+          status: "ERROR",
+          error: "no summary returned from GenerateContent",
+          created_at: t1,
+          content: "Encountered error in step execution: no summary returned from GenerateContent"
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const scanner = new TranscriptScanner();
+    const rec1 = scanner.scan(fakeBrain);
+    assert.equal(rec1.length, 1);
+    assert.equal(rec1[0].inferredStatus, "running");
+    assert.equal(rec1[0].terminalError, "");
+
+    const configStore = new ConfigStore(tmpRoot);
+    fs.writeFileSync(
+      configStore.settingsPath,
+      JSON.stringify({ brainDir: fakeBrain, annotationsDir: path.join(tmpRoot, "ann"), lookbackHours: 24 }),
+      "utf8"
+    );
+    const hookStateStore = new HookStateStore(configStore.stateDir);
+    fs.writeFileSync(
+      path.join(hookStateStore.hooksDir, `${sid}.json`),
+      JSON.stringify({
+        conversationId: sid,
+        status: "running",
+        consecutiveErrors: 1,
+        updatedAtMs: Date.now() - 1000,
+        lastEvent: "PostToolUse",
+        lastToolName: "search_web"
+      }),
+      "utf8"
+    );
+
+    const watcher = new WatcherService({
+      configStore,
+      hookStateStore,
+      transcriptScanner: scanner,
+      annotationStore: new AnnotationStore()
+    });
+    const notifies = [];
+    watcher.on("notify", (ev) => notifies.push(ev));
+
+    const snap1 = watcher.refresh();
+    assert.equal(snap1.sessions.length, 1);
+    assert.equal(snap1.sessions[0].status, "running");
+    assert.equal(notifies.length, 0);
+
+    // ERROR_MESSAGE still triggers alert and populates terminalError
+    fs.appendFileSync(
+      tPath,
+      JSON.stringify({
+        type: "ERROR_MESSAGE",
+        status: "ERROR",
+        error: "fatal error message",
+        created_at: new Date().toISOString()
+      }) + "\n",
+      "utf8"
+    );
+    const rec2 = scanner.scan(fakeBrain);
+    assert.equal(rec2.length, 1);
+    assert.equal(rec2[0].inferredStatus, "alert");
+    assert.match(rec2[0].terminalError, /fatal error message/);
+
+    // PLANNER_RESPONSE ERROR still triggers alert and populates terminalError
+    fs.appendFileSync(
+      tPath,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        status: "ERROR",
+        error: "upstream 503",
+        created_at: new Date(Date.now() + 1000).toISOString()
+      }) + "\n",
+      "utf8"
+    );
+    const rec3 = scanner.scan(fakeBrain);
+    assert.equal(rec3.length, 1);
+    assert.equal(rec3[0].inferredStatus, "alert");
+    assert.match(rec3[0].terminalError, /upstream 503/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

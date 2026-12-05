@@ -397,7 +397,10 @@ export class TranscriptScanner {
     } else if (lastStepHasAskQuestion || lastStep.status === "WAITING" || lastStep.status === "WAITING_FOR_USER") {
       inferredStatus = "waiting";
       waitingNote = askCall ? extractAskQuestionText(askCall) : "等待人工确认后继续执行";
-    } else if (lastStep.type === "ERROR_MESSAGE" || (lastStep.status === "ERROR" && lastStep.error)) {
+    } else if (
+      lastStep.type === "ERROR_MESSAGE" ||
+      (lastStep.type !== "GENERIC" && lastStep.status === "ERROR" && lastStep.error)
+    ) {
       inferredStatus = "alert";
       terminalError = String(lastStep.error || "执行发生错误").replace(/\s+/g, " ").trim().slice(0, 220);
     } else if (lastStep.type === "PLANNER_RESPONSE" && lastStep.status === "DONE" && lastTools.length === 0) {

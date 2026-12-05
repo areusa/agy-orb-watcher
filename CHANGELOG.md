@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.7] - 2026-12-05
+
+### Fixed
+- **Ignore Transient Single-Tool `GENERIC` Errors in Terminal Alert Check**: Narrowed the terminal error branch in [transcript-scanner.js](src/core/transcript-scanner.js) so a single failed `GENERIC` tool result (e.g. a failed search call while the model keeps running) stays `running` instead of flashing `alert`, leaving consecutive tool failures to `TOOL_ERROR_LOOP` (`>= 3`) and session-level failures to `ERROR_MESSAGE` / `PLANNER_RESPONSE ERROR` / `Stop(ERROR)`.
+
 ## [1.0.6] - 2026-12-05
 
 ### Fixed
